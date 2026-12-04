@@ -94,6 +94,33 @@ test("Data Viz counts each message once and prices it like /api/spend", async ()
   assert.equal(m.totals.cost, s.totals.cost, "Data Viz and Spend agree on a main-thread-only corpus");
 });
 
+test("prompts, model turns and tool calls count once despite streaming and resumed replays", async () => {
+  const prompt = (uuid: string, text: string, ts: string) =>
+    line({ type: "user", uuid, timestamp: ts, message: { role: "user", content: text } });
+  // One assistant message streamed as two lines: a text block, then a tool_use block.
+  const streamed = (id: string, toolId: string, ts: string) => [
+    line({ type: "assistant", uuid: `${id}-a`, timestamp: ts, message: { id, role: "assistant", model: "claude-opus-5", content: [{ type: "text", text: "on it" }] } }),
+    line({ type: "assistant", uuid: `${id}-b`, timestamp: ts, message: { id, role: "assistant", model: "claude-opus-5", content: [{ type: "tool_use", id: toolId, name: "Bash", input: {} }] } }),
+  ];
+  const first = [prompt("u1", "fix the build", "2026-07-01T10:00:00.000Z"), ...streamed("msg_1", "tu_1", "2026-07-01T10:00:05.000Z")];
+  const logDir = await corpus({
+    [PROJ]: {
+      "a.jsonl": first,
+      // Resumed: the earlier turn replayed verbatim, then one new turn.
+      "b.jsonl": [...first, prompt("u2", "now ship it", "2026-07-02T10:00:00.000Z"), ...streamed("msg_2", "tu_2", "2026-07-02T10:00:05.000Z")],
+    },
+  });
+
+  const m = await buildMetrics(logDir);
+  assert.equal(m.totals.userPrompts, 2);
+  assert.equal(m.totals.promptChars, "fix the build".length + "now ship it".length);
+  assert.equal(m.totals.assistant, 2);
+  assert.equal(m.totals.toolCalls, 2);
+  assert.deepEqual(m.tools, [{ name: "Bash", count: 2 }]);
+  assert.equal(m.topByCost[0].userPrompts, 2);
+  assert.equal(m.topByCost[0].assistant, 2);
+});
+
 test("an unrecognized model contributes tokens but no cost", async () => {
   const logDir = await corpus({
     [PROJ]: {
