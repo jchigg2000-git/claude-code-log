@@ -22,7 +22,20 @@ export interface UsageRow {
   output: number;
   cacheRead: number;
   cacheWrite5m: number;
+  /** 1-hour writes: the split's own 1-hour count plus whatever the split leaves unaccounted ({@link settle1h}). */
   cacheWrite1h: number;
+  /** Raw `cache_creation_input_tokens` and the split's own 1-hour count, kept so merging copies re-derives `cacheWrite1h` instead of stacking remainders. */
+  cacheWriteTotal: number;
+  cacheWrite1hSplit: number;
+}
+
+/**
+ * 1-hour cache writes for a row: the split's 1-hour count plus any part of the
+ * total the split doesn't account for (no split, an empty `{}`, or one short
+ * of the total), never dropped. A split larger than the total is taken as written.
+ */
+function settle1h(total: number, w5m: number, w1hSplit: number): number {
+  return w1hSplit + Math.max(0, total - w5m - w1hSplit);
 }
 
 /** Day strings repeat millions of times; intern them so rows share one copy. */
@@ -78,9 +91,6 @@ export function usageRow(o: Record<string, unknown>): UsageRow | null {
   const cw = num(usage.cache_creation_input_tokens);
   const cw5 = split ? num(split.ephemeral_5m_input_tokens) : 0;
   const cw1Split = split ? num(split.ephemeral_1h_input_tokens) : 0;
-  // Whatever the split doesn't account for (no split, an empty `{}`, or a
-  // split short of the total) is counted as 1-hour, never dropped.
-  const cw1 = cw1Split + Math.max(0, cw - cw5 - cw1Split);
   return {
     id,
     day: ts.length >= 10 ? intern(ts.slice(0, 10)) : "",
@@ -90,7 +100,9 @@ export function usageRow(o: Record<string, unknown>): UsageRow | null {
     output: num(usage.output_tokens),
     cacheRead: num(usage.cache_read_input_tokens),
     cacheWrite5m: cw5,
-    cacheWrite1h: cw1,
+    cacheWrite1h: settle1h(cw, cw5, cw1Split),
+    cacheWriteTotal: cw,
+    cacheWrite1hSplit: cw1Split,
   };
 }
 
@@ -98,15 +110,20 @@ export function usageRow(o: Record<string, unknown>): UsageRow | null {
  * Fold another copy of the same message into `into` (mutated): the largest
  * value of each bucket wins, which is order-independent — the last streamed
  * line carries the full output count, and a resumed file can hold the full
- * message where an earlier file holds a partial chunk. Day and model fill in
- * only where `into` has none.
+ * message where an earlier file holds a partial chunk. Cache writes merge
+ * the raw total and split counts, then re-derive the 1-hour figure, so copies
+ * that disagree on the split (one with none, one with a full 5-minute split)
+ * never count the same tokens in both buckets. Day and model fill in only
+ * where `into` has none.
  */
 export function mergeUsage(into: UsageRow, from: UsageRow): void {
   into.input = Math.max(into.input, from.input);
   into.output = Math.max(into.output, from.output);
   into.cacheRead = Math.max(into.cacheRead, from.cacheRead);
   into.cacheWrite5m = Math.max(into.cacheWrite5m, from.cacheWrite5m);
-  into.cacheWrite1h = Math.max(into.cacheWrite1h, from.cacheWrite1h);
+  into.cacheWriteTotal = Math.max(into.cacheWriteTotal, from.cacheWriteTotal);
+  into.cacheWrite1hSplit = Math.max(into.cacheWrite1hSplit, from.cacheWrite1hSplit);
+  into.cacheWrite1h = settle1h(into.cacheWriteTotal, into.cacheWrite5m, into.cacheWrite1hSplit);
   if (!into.day && from.day) into.day = from.day;
   if (!into.model && from.model) {
     into.model = from.model;

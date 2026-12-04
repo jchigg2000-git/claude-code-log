@@ -129,6 +129,28 @@ test("regression: cache writes a split doesn't account for are priced as 1-hour,
   assert.equal(m.totals.cost, 36.25);
 });
 
+test("regression: copies of one message that disagree on the TTL split never count a write in both buckets", async () => {
+  clearSpendCache();
+  const logDir = await mkdtemp(path.join(os.tmpdir(), "ccl-spend-"));
+  const total = { cache_creation_input_tokens: 1_000_000 };
+  await write(path.join(logDir, PROJ, `${SID}.jsonl`), [
+    asst("m1", "claude-opus-5", { ...total, cache_creation: { ephemeral_5m_input_tokens: 1_000_000, ephemeral_1h_input_tokens: 0 } }),
+    asst("m2", "claude-opus-5", { ...total, cache_creation: { ephemeral_5m_input_tokens: 600_000, ephemeral_1h_input_tokens: 400_000 } }),
+  ]);
+  // Replays of the same ids: m1 with an empty split, m2 with only its 1-hour half.
+  await write(path.join(logDir, PROJ, "22222222-2222-3333-4444-555555555555.jsonl"), [
+    asst("m1", "claude-opus-5", { ...total, cache_creation: {} }),
+    asst("m2", "claude-opus-5", { ...total, cache_creation: { ephemeral_1h_input_tokens: 400_000 } }),
+  ]);
+  const s = await buildSpend(logDir);
+  assert.equal(s.totals.tokens.cacheWrite5m, 1_600_000);
+  assert.equal(s.totals.tokens.cacheWrite1h, 400_000);
+  // 1.6M 5m × $6.25 + 0.4M 1h × $10 (Opus 5)
+  assert.equal(s.totals.cost, 14);
+  const m = await buildMetrics(logDir);
+  assert.equal(m.totals.cost, 14);
+});
+
 test("regression: one charge per message.id, each bucket at the model's own rate (Opus 5.5, not the opus family)", async () => {
   clearSpendCache();
   const logDir = await mkdtemp(path.join(os.tmpdir(), "ccl-spend-"));
