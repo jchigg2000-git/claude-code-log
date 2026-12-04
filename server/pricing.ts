@@ -4,16 +4,18 @@ import { fileURLToPath } from "node:url";
 
 /**
  * Model pricing used to turn transcript token counts into an estimated spend.
- * Anthropic doesn't expose rates via an API, so {@link DEFAULT_PRICING} below
- * is a point-in-time snapshot of public list pricing — bump
- * {@link PRICING_EFFECTIVE} whenever that table is edited.
+ * Anthropic doesn't expose rates via an API, so {@link MODEL_PRICING} (per
+ * model) and {@link DEFAULT_PRICING} (per-family fallback) below are a
+ * point-in-time snapshot of public list pricing — bump
+ * {@link PRICING_EFFECTIVE} whenever either table is edited.
  *
  * Rates are OVERRIDABLE without touching source, two ways (checked in order):
  *   1. `CLAUDE_CODE_LOG_PRICING` env var — path to an override JSON file.
  *   2. `pricing.json` at the repo root.
- * Either file may set `effective` and/or `rates`; every field is optional,
- * and a family missing or invalid in `rates` just keeps the built-in rate for
- * that family. Missing or malformed files degrade silently to the built-in
+ * Either file may set `effective` and/or `rates`; every field is optional.
+ * A family set in `rates` prices EVERY model in that family at the file's
+ * rate (replacing the built-in per-model rates for it); a family missing or
+ * invalid there keeps the built-in rates. Missing or malformed files degrade silently to the built-in
  * table — this app never throws on a filesystem read, and pricing is no
  * exception.
  */
@@ -26,15 +28,13 @@ export type PricingTable = Record<ModelFamily, RateTuple>;
 export const PRICING_FAMILIES = ["fable", "opus", "opus-legacy", "sonnet", "haiku"] as const;
 
 /**
- * Built-in public list pricing, USD per 1M tokens: [input, output, cacheWrite, cacheRead].
- * Effective as of {@link PRICING_EFFECTIVE} — bump that constant whenever this table changes.
+ * Built-in FAMILY fallback, USD per 1M tokens: [input, output, cacheWrite, cacheRead].
+ * Used only for a model id that {@link MODEL_PRICING} doesn't list (an older
+ * or newer point release), and as the shape an override file sets.
  *
  * Cache-write is the 5-minute-TTL rate (1.25× input); cache-read is 0.1× input.
- * `opus` covers Opus 4.5 and later (incl. Opus 5) at $5/$25; `opus-legacy`
- * keeps the pre-4.5 rate ($15/$75 — Opus 4.0/4.1, Claude 3 Opus) so old
- * transcripts still price at what those models actually cost. `fable` covers
- * Fable 5 and Mythos 5 ($10/$50). Sonnet 5 list rate is $3/$15 (the 2026
- * introductory $2/$10 is ignored — this app prices at list).
+ * `opus-legacy` keeps the pre-4.5 rate ($15/$75 — Opus 4.0/4.1, Claude 3
+ * Opus) so old transcripts still price at what those models actually cost.
  */
 export const DEFAULT_PRICING: PricingTable = {
   fable: [10, 50, 12.5, 1],
@@ -44,8 +44,69 @@ export const DEFAULT_PRICING: PricingTable = {
   haiku: [1, 5, 1.25, 0.1],
 };
 
-/** The date {@link DEFAULT_PRICING} reflects. MUST be bumped whenever that table is edited. */
-export const PRICING_EFFECTIVE = "2026-08-11";
+/** USD per 1M tokens for one model, every billed bucket at its own rate. */
+export interface ModelRates {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite5m: number;
+  cacheWrite1h: number;
+}
+
+/** Cache writes are 1.25× input (5-minute TTL) and 2× input (1-hour TTL) on every current model. */
+const rates = (input: number, output: number, cacheRead: number): ModelRates => ({
+  input,
+  output,
+  cacheRead,
+  cacheWrite5m: input * 1.25,
+  cacheWrite1h: input * 2,
+});
+const fromTuple = ([input, output, cacheWrite, cacheRead]: RateTuple): ModelRates => ({
+  input,
+  output,
+  cacheRead,
+  cacheWrite5m: cacheWrite,
+  cacheWrite1h: input * 2,
+});
+
+/**
+ * Per-model list prices (Anthropic first-party API), keyed by model-id prefix;
+ * the longest matching prefix wins, so `claude-fable-5-2` beats `claude-fable-5`.
+ * Verified against the claude-api reference's model table (cached 2026-11-03).
+ *
+ * The family table above is too coarse for these: within one family the
+ * point releases are priced differently (Opus 5.5 $4/$20 vs Opus 5 $5/$25,
+ * Sonnet 5.x $2/$10 vs Sonnet 4.6 $3/$15, Haiku 5.5 $0.10/$0.50 vs Haiku 4.5
+ * $1/$5), and cache reads are not always 0.1× input (0.025× on Fable /
+ * Mythos 5.1 and 5.2, 0.05× on Opus 5.5 and Sonnet 5.5).
+ *
+ * Not modelled: Haiku 5.5's long-prompt tier ($0.50/$2.50 above 100K prompt
+ * tokens) — every Haiku 5.5 call is priced at the base tier, as the owner's
+ * own cost meter does. Fast mode and batch discounts aren't visible in the
+ * transcript and aren't modelled either.
+ */
+export const MODEL_PRICING: Record<string, ModelRates> = {
+  "claude-fable-5-2": rates(8, 40, 0.2),
+  "claude-mythos-5-2": rates(8, 40, 0.2),
+  "claude-fable-5-1": rates(10, 50, 0.25),
+  "claude-mythos-5-1": rates(10, 50, 0.25),
+  "claude-fable-5": rates(10, 50, 1),
+  "claude-mythos-5": rates(10, 50, 1),
+  "claude-opus-5-5": rates(4, 20, 0.2),
+  "claude-opus-5": rates(5, 25, 0.5),
+  "claude-opus-4-8": rates(5, 25, 0.5),
+  "claude-opus-4-7": rates(5, 25, 0.5),
+  "claude-opus-4-6": rates(5, 25, 0.5),
+  "claude-sonnet-5-5": rates(2, 10, 0.1),
+  "claude-sonnet-5": rates(2, 10, 0.2),
+  "claude-sonnet-4-6": rates(3, 15, 0.3),
+  "claude-haiku-5-5": rates(0.1, 0.5, 0.01),
+  "claude-haiku-4-5": rates(1, 5, 0.1),
+};
+const MODEL_KEYS = Object.keys(MODEL_PRICING).sort((a, b) => b.length - a.length);
+
+/** The date the built-in tables reflect. MUST be bumped whenever either table is edited. */
+export const PRICING_EFFECTIVE = "2026-11-03";
 
 /** Model ids on the modern ($5/$25) opus rate: Opus 4.5–4.8 and Opus 5+. */
 const MODERN_OPUS = /opus-(4-[5-9]|[5-9])/;
@@ -66,6 +127,27 @@ export interface LoadedPricing {
   rates: PricingTable;
   source: PricingSource;
   effective: string;
+  /** Families an override file set; those price every model in the family at the file's rate. */
+  overridden?: ModelFamily[];
+}
+
+/**
+ * The rates one model id is billed at, or null for a non-Claude/unknown id.
+ * A family the operator overrode in a pricing file uses the file's rate for
+ * every model in it; otherwise the per-model table, then the family fallback.
+ * Date suffixes and provider prefixes (`us.anthropic.`) are tolerated.
+ */
+export function ratesFor(model: unknown, pricing: LoadedPricing): ModelRates | null {
+  const fam = family(model);
+  if (!fam) return null;
+  if (pricing.overridden?.includes(fam)) return fromTuple(pricing.rates[fam]);
+  const m = (model as string).toLowerCase();
+  const at = m.indexOf("claude-");
+  const id = at >= 0 ? m.slice(at) : m;
+  for (const k of MODEL_KEYS) {
+    if (id.startsWith(k) && !/[0-9]/.test(id.charAt(k.length))) return MODEL_PRICING[k];
+  }
+  return fromTuple(pricing.rates[fam]);
 }
 
 // Resolved relative to this module, never the process cwd — the API can be
@@ -138,6 +220,7 @@ export async function loadPricing(): Promise<LoadedPricing> {
       rates: { ...DEFAULT_PRICING, ...override.rates },
       source,
       effective: override.effective ?? PRICING_EFFECTIVE,
+      overridden: Object.keys(override.rates) as ModelFamily[],
     };
     return cached;
   }

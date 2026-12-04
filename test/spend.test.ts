@@ -62,7 +62,7 @@ test("spend counts nested subagent/workflow transcripts, each message once, cach
   const s = await buildSpend(logDir);
 
   // main:     1M in × $5 + 100k out × $25                       = 7.50
-  // subagent: 10M read × $0.30 + 1M 5m × $3.75 + 1M 1h × $6.00  = 12.75
+  // subagent: 10M read × $0.20 + 1M 5m × $2.50 + 1M 1h × $4.00  = 8.50  (Sonnet 5 is $2/$10)
   // workflow: 1M out × $5                                        = 5.00
   assert.equal(s.totals.messages, 3);
   assert.equal(s.totals.usageLines, 5);
@@ -70,19 +70,19 @@ test("spend counts nested subagent/workflow transcripts, each message once, cach
     s.lanes.map((l) => [l.lane, l.cost]),
     [
       ["main", 7.5],
-      ["subagent", 12.75],
+      ["subagent", 8.5],
       ["workflow", 5],
     ],
   );
-  assert.equal(s.totals.cost, 25.25);
+  assert.equal(s.totals.cost, 21);
   assert.equal(s.totals.tokens.cacheWrite5m, 1_000_000);
   assert.equal(s.totals.tokens.cacheWrite1h, 1_000_000);
   assert.equal(s.totals.nestedFiles, 2);
 
   const explore = s.agentTypes.find((a) => a.type === "Explore");
   assert.equal(explore?.lane, "subagent");
-  assert.deepEqual(explore?.byTier, { sonnet: 12.75 });
-  assert.equal(s.projects[0].delegated, 17.75);
+  assert.deepEqual(explore?.byTier, { sonnet: 8.5 });
+  assert.equal(s.projects[0].delegated, 13.5);
   assert.deepEqual(
     s.tiers.map((t) => t.tier),
     ["opus", "sonnet", "haiku"],
@@ -97,6 +97,32 @@ test("a usage block with no cache_creation split prices its writes at the 1-hour
   ]);
   const s = await buildSpend(logDir);
   assert.equal(s.totals.cost, 10); // 1M × (2 × $5 input)
+});
+
+test("regression: one charge per message.id, each bucket at the model's own rate (Opus 5.5, not the opus family)", async () => {
+  clearSpendCache();
+  const logDir = await mkdtemp(path.join(os.tmpdir(), "ccl-spend-"));
+  const u = {
+    input_tokens: 1_000_000,
+    cache_read_input_tokens: 10_000_000,
+    cache_creation_input_tokens: 2_000_000,
+    cache_creation: { ephemeral_5m_input_tokens: 1_000_000, ephemeral_1h_input_tokens: 1_000_000 },
+  };
+  // Streamed twice in the session, then replayed by a resume into a subagent file.
+  await write(path.join(logDir, PROJ, `${SID}.jsonl`), [
+    asst("msg_55", "claude-opus-5-5", { ...u, output_tokens: 7 }),
+    asst("msg_55", "claude-opus-5-5", { ...u, output_tokens: 100_000 }),
+  ]);
+  await write(path.join(logDir, PROJ, SID, "subagents", "agent-z.jsonl"), [
+    asst("msg_55", "claude-opus-5-5", { ...u, output_tokens: 100_000 }),
+  ]);
+  const s = await buildSpend(logDir);
+  // $4 in + $2 out (100k × $20) + $2 reads (10M × $0.20) + $5 5m writes + $8 1h writes.
+  // The old family table said 28.75; reads/writes at the input rate would say 54.
+  assert.equal(s.totals.messages, 1);
+  assert.equal(s.totals.usageLines, 3);
+  assert.equal(s.totals.cost, 21);
+  assert.deepEqual(s.lanes.map((l) => l.lane), ["main"]);
 });
 
 test("the days window drops older messages, and excluded project dirs are never read", async () => {

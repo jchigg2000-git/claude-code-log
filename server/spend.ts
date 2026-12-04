@@ -2,7 +2,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { repoKeysFor } from "./fsScan.ts";
 import { matchRepo, resolveProjectName } from "./projectNames.ts";
-import { family, loadPricing, type LoadedPricing, type ModelFamily, type PricingSource } from "./pricing.ts";
+import { family, loadPricing, ratesFor, type LoadedPricing, type ModelFamily, type PricingSource } from "./pricing.ts";
 import { ttlMemo } from "./memo.ts";
 
 /**
@@ -29,10 +29,12 @@ import { ttlMemo } from "./memo.ts";
  *      Resumed sessions also replay earlier turns into a new file. So messages
  *      are deduped by `message.id` across the WHOLE corpus, keeping the
  *      largest value seen for each token field.
- *   2. Cache reads and cache writes are priced separately, and cache writes
- *      are split by TTL: 5-minute writes at the table's cache-write rate
- *      (1.25× input), 1-hour writes at 2× input. A usage block with no
- *      `cache_creation` split is priced as 1-hour (Claude Code's default TTL).
+ *   2. Each message is priced at ITS OWN model's rates (Opus 5.5 is not
+ *      Opus 5; Haiku 5.5 is not Haiku 4.5), and cache reads and cache writes
+ *      are priced separately at their own rates, never the input rate. Cache
+ *      writes are split by TTL: 5-minute writes at 1.25× input, 1-hour writes
+ *      at 2× input. A usage block with no `cache_creation` split is priced as
+ *      1-hour (Claude Code's default TTL).
  *   3. It is an ESTIMATE at list prices (server/pricing.ts), not an invoice.
  *
  * Read-only like every other route. Project directories whose name contains
@@ -311,11 +313,21 @@ async function walkNested(dir: string, rel: string, depth: number, out: { full: 
   }
 }
 
-/** USD for one message at the loaded table. 1-hour cache writes are 2× input. */
+/**
+ * USD for one message at its own model's rates (server/pricing.ts
+ * `ratesFor`), every bucket at its own rate: cache reads and both cache-write
+ * TTLs are never priced at the input rate.
+ */
 function priceOf(e: MsgEntry, pricing: LoadedPricing): number {
-  if (e.tier === "other") return 0;
-  const [pi, po, pcw, pcr] = pricing.rates[e.tier];
-  return (e.input * pi + e.output * po + e.cacheRead * pcr + e.cacheWrite5m * pcw + e.cacheWrite1h * pi * 2) / 1_000_000;
+  const r = ratesFor(e.model, pricing);
+  if (!r) return 0;
+  return (
+    e.input * r.input +
+    e.output * r.output +
+    e.cacheRead * r.cacheRead +
+    e.cacheWrite5m * r.cacheWrite5m +
+    e.cacheWrite1h * r.cacheWrite1h
+  ) / 1_000_000;
 }
 
 const zeroLanes = (): Record<SpendLane, number> => ({ main: 0, subagent: 0, workflow: 0, nested: 0 });

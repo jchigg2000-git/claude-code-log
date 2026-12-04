@@ -155,12 +155,12 @@ The Settings panel has a **Copy embed prompt** button. It copies a prompt you ca
 
 ## Model pricing
 
-Spend is estimated from per-message token usage priced at public list rates. Those rates change, so they aren't buried in the source: the built-in table lives in `server/pricing.ts` with the date it reflects, and either of two overrides wins over it —
+Spend is estimated from per-message token usage priced at public list rates. Each message is priced at its own model's rates — point releases inside one family differ (Opus 5.5 is $4/$20 where Opus 5 is $5/$25; Haiku 5.5 is a tenth of Haiku 4.5), and so do cache-read multipliers (0.025× input on Fable 5.1/5.2, 0.05× on Opus 5.5 and Sonnet 5.5, 0.1× elsewhere). Those rates change, so they aren't buried in the source: the built-in per-model table and a per-family fallback for ids it doesn't list live in `server/pricing.ts` with the date they reflect. Haiku 5.5's long-prompt tier (above 100K prompt tokens) isn't modelled. Either of two overrides wins over the built-in rates —
 
 - a `pricing.json` at the repo root (gitignored, it's operator-local), or
 - `CLAUDE_CODE_LOG_PRICING=/path/to/rates.json`.
 
-Copy `pricing.example.json` to start. Rates are keyed by model family — `fable` (Fable/Mythos 5), `opus` (Opus 4.5+ and Opus 5), `opus-legacy` (pre-4.5 Opus, so old transcripts still price at what those models actually cost), `sonnet`, `haiku`. Every field is optional, so a file that only sets `opus` overrides only opus; a malformed or unreadable file falls back to the built-in table rather than failing. The table is read once per process, so editing it needs a server restart. The Data Viz caption names which source and effective date produced the numbers you're looking at, so a stale table is visible rather than silent.
+Copy `pricing.example.json` to start. Override rates are keyed by model family — `fable` (Fable/Mythos 5.x), `opus` (Opus 4.5+ and Opus 5.x), `opus-legacy` (pre-4.5 Opus, so old transcripts still price at what those models actually cost), `sonnet`, `haiku` — and a family you set prices every model in it at that one rate, replacing the built-in per-model rates for that family. Every field is optional, so a file that only sets `opus` overrides only opus; a malformed or unreadable file falls back to the built-in table rather than failing. The table is read once per process, so editing it needs a server restart. The Data Viz caption names which source and effective date produced the numbers you're looking at, so a stale table is visible rather than silent.
 
 ## Security posture
 

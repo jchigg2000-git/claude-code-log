@@ -2,7 +2,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { repoKeysFor } from "./fsScan.ts";
 import { matchRepo, resolveProjectName } from "./projectNames.ts";
-import { family, loadPricing, type LoadedPricing, type PricingSource } from "./pricing.ts";
+import { loadPricing, ratesFor, type LoadedPricing, type PricingSource } from "./pricing.ts";
 import { ttlMemo } from "./memo.ts";
 
 /**
@@ -444,11 +444,12 @@ function scanTranscript(raw: string, pricing: LoadedPricing): FileAgg {
       agg.tokCR += tcr;
 
       const model = typeof msg.model === "string" ? msg.model : null;
-      const fam = family(model);
+      // Per-model rates (server/pricing.ts). Data Viz has no TTL split, so
+      // cache writes price at the 5-minute rate here; /api/spend splits them.
+      const r = ratesFor(model, pricing);
       let cost = 0;
-      if (fam) {
-        const [pi, po, pcw, pcr] = pricing.rates[fam];
-        cost = (ti * pi + to * po + tcw * pcw + tcr * pcr) / 1_000_000;
+      if (r) {
+        cost = (ti * r.input + to * r.output + tcw * r.cacheWrite5m + tcr * r.cacheRead) / 1_000_000;
       }
       agg.cost += cost;
       if (model) agg.modelTokens.set(model, (agg.modelTokens.get(model) ?? 0) + ti + to + tcw + tcr);
