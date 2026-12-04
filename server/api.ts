@@ -7,7 +7,7 @@ import { buildWords, clearWordsCache } from "./words.ts";
 import { buildSpend, clearSpendCache } from "./spend.ts";
 import { readTranscriptCapped, TRANSCRIPT_EVENT_CAP } from "./jsonl.ts";
 import { resolveRoot, safeResolveReal } from "./paths.ts";
-import { isExcludedPath } from "./exclude.ts";
+import { isExcluded } from "./exclude.ts";
 
 function send(res: ServerResponse, status: number, body: unknown): void {
   const json = JSON.stringify(body);
@@ -34,11 +34,18 @@ async function root(
   url: URL,
   param: "logDir" | "repoRoot",
 ): Promise<string | null> {
-  const resolved = await resolveRoot(url.searchParams.get(param) ?? "");
+  const raw = url.searchParams.get(param) ?? "";
+  const resolved = await resolveRoot(raw);
   if (!resolved) {
     send(res, 400, {
       error: `${param} must be a directory inside your home directory (or a path listed in CLAUDE_CODE_LOG_ROOTS)`,
     });
+    return null;
+  }
+  // A root that IS (or sits inside) an excluded project would hand every file
+  // in it to the scanners; refuse it outright. The scanners also check each file.
+  if ((await isExcluded(raw)) || (await isExcluded(resolved))) {
+    send(res, 404, { error: `${param} is excluded by CLAUDE_CODE_LOG_EXCLUDE` });
     return null;
   }
   return resolved;
@@ -150,7 +157,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         send(res, 400, { error: "repo path is outside the configured base root" });
         return true;
       }
-      if (isExcludedPath(repoPath)) {
+      if ((await isExcluded(rawPath)) || (await isExcluded(repoPath))) {
         send(res, 404, { error: "excluded by CLAUDE_CODE_LOG_EXCLUDE" });
         return true;
       }
@@ -220,9 +227,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         send(res, 400, { error: "session file is outside the configured log location" });
         return true;
       }
-      // Checked on the caller's path as well as the resolved one, so a symlink
-      // can't launder an excluded project's transcript past the filter.
-      if (isExcludedPath(file) || isExcludedPath(rawFile)) {
+      // isExcluded checks the caller's spelling (any case, URL-decoded) and the
+      // real path behind every symlink, before the file is opened.
+      if ((await isExcluded(rawFile)) || (await isExcluded(file))) {
         send(res, 404, { error: "excluded by CLAUDE_CODE_LOG_EXCLUDE" });
         return true;
       }

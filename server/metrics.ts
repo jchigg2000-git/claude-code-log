@@ -4,7 +4,7 @@ import { repoKeysFor } from "./fsScan.ts";
 import { matchRepo, resolveProjectName } from "./projectNames.ts";
 import { loadPricing, ratesFor, type LoadedPricing, type PricingSource } from "./pricing.ts";
 import { ttlMemo } from "./memo.ts";
-import { excludePatterns, isExcludedDir } from "./exclude.ts";
+import { excludePatterns, isExcluded, isExcludedDir } from "./exclude.ts";
 
 /**
  * Corpus-wide metrics derived from the raw `.jsonl` transcripts: volume, pace,
@@ -507,8 +507,8 @@ async function computeMetrics(
 
   let dirNames: string[];
   let scanned = true;
+  const excludes = excludePatterns();
   try {
-    const excludes = excludePatterns();
     dirNames = (await readdir(logDir, { withFileTypes: true }))
       .filter((e) => e.isDirectory() && !isExcludedDir(e.name, excludes))
       .map((e) => e.name);
@@ -545,6 +545,7 @@ async function computeMetrics(
   for (const dirName of dirNames) {
     const scaffold = isScaffold(dirName);
     const projDir = path.join(logDir, dirName);
+    if (await isExcluded(projDir, excludes)) continue;
     let files: string[];
     try {
       files = (await readdir(projDir)).filter((f) => f.endsWith(".jsonl"));
@@ -578,6 +579,7 @@ async function computeMetrics(
 
     for (const f of files) {
       const full = path.join(projDir, f);
+      if (await isExcluded(full, excludes)) continue; // a symlink into an excluded project
       let agg: FileAgg;
       try {
         const st = await stat(full);

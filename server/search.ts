@@ -6,7 +6,7 @@ import { repoKeysFor } from "./fsScan.ts";
 import { resolveProjectPath } from "./projectNames.ts";
 import { peekSearchable, putSearchable, type SearchableEvent } from "./transcriptCache.ts";
 import { ttlMemo } from "./memo.ts";
-import { excludePatterns, isExcludedDir } from "./exclude.ts";
+import { excludePatterns, isExcluded, isExcludedDir } from "./exclude.ts";
 
 export interface SearchMatch {
   file: string;
@@ -67,8 +67,9 @@ export interface SearchSession {
  */
 export async function enumerateSessions(logDir: string): Promise<SearchSession[]> {
   let dirNames: string[];
+  // CLAUDE_CODE_LOG_EXCLUDE: never opened (Search and Words read only what this returns).
+  const excludes = excludePatterns();
   try {
-    const excludes = excludePatterns(); // CLAUDE_CODE_LOG_EXCLUDE: never opened (Search and Words)
     dirNames = (await readdir(logDir, { withFileTypes: true }))
       .filter((e) => e.isDirectory() && !isExcludedDir(e.name, excludes))
       .map((e) => e.name);
@@ -79,6 +80,7 @@ export async function enumerateSessions(logDir: string): Promise<SearchSession[]
   const out: SearchSession[] = [];
   for (const dirName of dirNames) {
     const projDir = path.join(logDir, dirName);
+    if (await isExcluded(projDir, excludes)) continue;
     let files: string[];
     try {
       files = (await readdir(projDir)).filter((f) => f.endsWith(".jsonl"));
@@ -88,6 +90,7 @@ export async function enumerateSessions(logDir: string): Promise<SearchSession[]
     const approxPath = decodeProjectDirApprox(dirName);
     for (const f of files) {
       const full = path.join(projDir, f);
+      if (await isExcluded(full, excludes)) continue; // a symlink into an excluded project
       try {
         const st = await stat(full);
         out.push({

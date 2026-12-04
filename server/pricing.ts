@@ -13,9 +13,10 @@ import { fileURLToPath } from "node:url";
  *   1. `CLAUDE_CODE_LOG_PRICING` env var — path to an override JSON file.
  *   2. `pricing.json` at the repo root.
  * Either file may set `effective` and/or `rates`; every field is optional.
- * A family set in `rates` prices EVERY model in that family at the file's
- * rate (replacing the built-in per-model rates for it); a family missing or
- * invalid there keeps the built-in rates. Missing or malformed files degrade silently to the built-in
+ * `rates` keys are either a model-id prefix (`"claude-opus-5-5"`), which beats
+ * the built-in rate for that model, or a family (`"opus"`), which applies only
+ * to model ids with no per-model rate (see {@link ratesFor}); an invalid entry
+ * is dropped and the built-in rate kept. Missing or malformed files degrade silently to the built-in
  * table — this app never throws on a filesystem read, and pricing is no
  * exception.
  */
@@ -127,27 +128,61 @@ export interface LoadedPricing {
   rates: PricingTable;
   source: PricingSource;
   effective: string;
-  /** Families an override file set; those price every model in the family at the file's rate. */
-  overridden?: ModelFamily[];
+  /** Per-model rates an override file set (keys are `claude-…` id prefixes). */
+  modelRates?: Record<string, RateTuple>;
+}
+
+/** {@link ModelRates} plus where they came from. */
+export interface ResolvedRates extends ModelRates {
+  /**
+   * True when the id matched no per-model rate (built-in or override) and was
+   * priced at its family's fallback rate — e.g. an unlisted point release like
+   * `claude-opus-5-1` priced as Opus 5. The figure is an estimate of an estimate.
+   */
+  estimated: boolean;
+}
+
+/**
+ * Longest `claude-…` key that prefixes the id at a version boundary. What
+ * follows the key may be nothing, a date suffix (`-20251101`) or a non-version
+ * tag (`[1m]`), but not another version number: `claude-opus-5-1` is a
+ * different point release from `claude-opus-5`, not a dated snapshot of it.
+ */
+function longestPrefix(id: string, keys: Iterable<string>): string | null {
+  let best: string | null = null;
+  for (const k of keys) {
+    if (!id.startsWith(k) || (best && k.length <= best.length)) continue;
+    const rest = id.slice(k.length);
+    if (/^[0-9]/.test(rest)) continue; // claude-opus-5 vs claude-opus-55
+    const ver = /^-(\d+)/.exec(rest);
+    if (ver && ver[1].length < 8) continue; // -1 is a point release; -20251101 is a date
+    best = k;
+  }
+  return best;
 }
 
 /**
  * The rates one model id is billed at, or null for a non-Claude/unknown id.
- * A family the operator overrode in a pricing file uses the file's rate for
- * every model in it; otherwise the per-model table, then the family fallback.
- * Date suffixes and provider prefixes (`us.anthropic.`) are tolerated.
+ * Order: a per-model rate from an override file, then the built-in per-model
+ * table, then the family rate (override file's, else built-in). A FAMILY
+ * override therefore never beats a per-model rate — an old pricing.json that
+ * sets every family can't silently re-price Haiku 5.5 at Haiku 4.5's rate;
+ * override a specific model by its id instead. Date suffixes and provider
+ * prefixes (`us.anthropic.`) are tolerated.
  */
-export function ratesFor(model: unknown, pricing: LoadedPricing): ModelRates | null {
+export function ratesFor(model: unknown, pricing: LoadedPricing): ResolvedRates | null {
   const fam = family(model);
   if (!fam) return null;
-  if (pricing.overridden?.includes(fam)) return fromTuple(pricing.rates[fam]);
   const m = (model as string).toLowerCase();
   const at = m.indexOf("claude-");
   const id = at >= 0 ? m.slice(at) : m;
-  for (const k of MODEL_KEYS) {
-    if (id.startsWith(k) && !/[0-9]/.test(id.charAt(k.length))) return MODEL_PRICING[k];
+  if (pricing.modelRates) {
+    const k = longestPrefix(id, Object.keys(pricing.modelRates));
+    if (k) return { ...fromTuple(pricing.modelRates[k]), estimated: false };
   }
-  return fromTuple(pricing.rates[fam]);
+  const k = longestPrefix(id, MODEL_KEYS);
+  if (k) return { ...MODEL_PRICING[k], estimated: false };
+  return { ...fromTuple(pricing.rates[fam]), estimated: true };
 }
 
 // Resolved relative to this module, never the process cwd — the API can be
@@ -166,6 +201,7 @@ function isRateTuple(v: unknown): v is RateTuple {
 interface OverrideFile {
   effective?: string;
   rates: Partial<PricingTable>;
+  modelRates: Record<string, RateTuple>;
 }
 
 /** Read + validate one override file. Returns null on any read/parse failure or if it has nothing usable. */
@@ -184,10 +220,14 @@ async function readOverrideFile(file: string): Promise<OverrideFile | null> {
       const v = rawRates[fam];
       if (isRateTuple(v)) rates[fam] = v; // invalid family arrays are dropped, not fatal
     }
+    const modelRates: Record<string, RateTuple> = {};
+    for (const [k, v] of Object.entries(rawRates)) {
+      if (k.toLowerCase().startsWith("claude-") && isRateTuple(v)) modelRates[k.toLowerCase()] = v;
+    }
     const effective =
       typeof parsed.effective === "string" && parsed.effective.trim() ? parsed.effective : undefined;
-    if (!effective && Object.keys(rates).length === 0) return null; // nothing usable in the file
-    return { effective, rates };
+    if (!effective && Object.keys(rates).length === 0 && Object.keys(modelRates).length === 0) return null;
+    return { effective, rates, modelRates };
   } catch {
     return null; // malformed JSON
   }
@@ -216,11 +256,22 @@ export async function loadPricing(): Promise<LoadedPricing> {
   for (const { file, source } of candidates) {
     const override = await readOverrideFile(file);
     if (!override) continue;
+    const shadowed = (Object.keys(override.rates) as ModelFamily[]).filter((fam) =>
+      MODEL_KEYS.some((k) => family(k) === fam),
+    );
+    if (shadowed.length) {
+      // Loud, once per process (this function is memoized): the old example
+      // file set every family, and those rates no longer beat per-model ones.
+      console.warn(
+        `[claude-code-log] ${file}: family rate(s) for ${shadowed.join(", ")} apply only to model ids ` +
+          `without a built-in per-model rate; to override a listed model, key it by id (e.g. "claude-opus-5-5").`,
+      );
+    }
     cached = {
       rates: { ...DEFAULT_PRICING, ...override.rates },
       source,
       effective: override.effective ?? PRICING_EFFECTIVE,
-      overridden: Object.keys(override.rates) as ModelFamily[],
+      modelRates: override.modelRates,
     };
     return cached;
   }

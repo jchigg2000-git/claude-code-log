@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { ttlMemo } from "./memo.ts";
 import { allowedRoots, safeResolve } from "./paths.ts";
-import { excludePatterns, isExcludedPath } from "./exclude.ts";
+import { excludePatterns, isExcluded, matchesExclude } from "./exclude.ts";
 
 /**
  * Reconstruct the project→project journey from `~/.claude/history.jsonl` — the
@@ -145,6 +145,7 @@ async function computeJourney(
   let historyFound = true;
   try {
     if (!historyAllowed) throw new Error("history.jsonl resolves outside the allowed roots");
+    if (await isExcluded(historyPath)) throw new Error("history.jsonl is excluded by CLAUDE_CODE_LOG_EXCLUDE");
     raw = await readFile(historyPath, "utf8");
   } catch {
     // Not an error: plenty of machines have no history file. Report it as a
@@ -168,7 +169,7 @@ async function computeJourney(
     if (!o || typeof o !== "object") continue;
     if (typeof o.timestamp !== "number" || o.timestamp < cutoff) continue;
     if (typeof o.project !== "string" || !o.project) continue;
-    if (isExcludedPath(o.project, excludes)) continue;
+    if (matchesExclude(o.project, excludes)) continue; // lexical: the project path is never opened
     const { id, name } = normalizeProject(o.project);
     entries.push({ ...o, display: typeof o.display === "string" ? o.display : "", id, name });
   }

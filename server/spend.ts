@@ -2,9 +2,9 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { repoKeysFor } from "./fsScan.ts";
 import { matchRepo, resolveProjectName } from "./projectNames.ts";
-import { family, loadPricing, ratesFor, type LoadedPricing, type ModelFamily, type PricingSource } from "./pricing.ts";
+import { family, loadPricing, ratesFor, type ModelFamily, type ModelRates, type PricingSource } from "./pricing.ts";
 import { ttlMemo } from "./memo.ts";
-import { excludePatterns, isExcludedDir } from "./exclude.ts";
+import { excludePatterns, isExcluded, isExcludedDir } from "./exclude.ts";
 
 /**
  * Fleet spend: where the money actually goes once subagents are counted.
@@ -28,8 +28,9 @@ import { excludePatterns, isExcludedDir } from "./exclude.ts";
  *      message as several lines (one per content block) that repeat the same
  *      `message.id` and `usage`; only the last carries the full output count.
  *      Resumed sessions also replay earlier turns into a new file. So messages
- *      are deduped by `message.id` across the WHOLE corpus, keeping the
- *      largest value seen for each token field.
+ *      are deduped by `message.id` (else the line's `requestId`) across the
+ *      WHOLE corpus, keeping the largest value seen for each token field in
+ *      any copy, and charged to the first file that carries the id.
  *   2. Each message is priced at ITS OWN model's rates (Opus 5.5 is not
  *      Opus 5; Haiku 5.5 is not Haiku 4.5), and cache reads and cache writes
  *      are priced separately at their own rates, never the input rate. Cache
@@ -116,6 +117,12 @@ export interface SpendResult {
   projects: ProjectSpend[];
   byDay: DaySpend[];
   unpricedModels: string[];
+  /**
+   * Model ids with no per-model rate, priced at their family's fallback rate
+   * (e.g. an unlisted point release). Their share of every figure is a rougher
+   * estimate than the rest.
+   */
+  estimatedModels: string[];
   pricing: { source: PricingSource; effective: string };
 }
 
@@ -186,12 +193,16 @@ export function scanSpendBuffer(buf: Buffer): FileSpend {
     const usage = msg?.usage && typeof msg.usage === "object" ? (msg.usage as Record<string, unknown>) : null;
     if (!msg || !usage) continue;
     usageLines++;
+    // message.id first; without one, the API requestId, which every streamed
+    // line of one response shares (a per-line uuid would charge each block).
     const id =
       typeof msg.id === "string" && msg.id
         ? msg.id
-        : typeof o.uuid === "string" && o.uuid
-          ? o.uuid
-          : `noid:${++noIdSeq}`; // no id at all: unique corpus-wide, never merged
+        : typeof o.requestId === "string" && o.requestId
+          ? `req:${o.requestId}`
+          : typeof o.uuid === "string" && o.uuid
+            ? o.uuid
+            : `noid:${++noIdSeq}`; // no id at all: unique corpus-wide, never merged
     const model = typeof msg.model === "string" ? msg.model : "";
     // Claude Code's synthetic placeholder rows carry no billed tokens.
     if (model === "<synthetic>") continue;
@@ -314,8 +325,7 @@ async function walkNested(dir: string, rel: string, depth: number, out: { full: 
  * `ratesFor`), every bucket at its own rate: cache reads and both cache-write
  * TTLs are never priced at the input rate.
  */
-function priceOf(e: MsgEntry, pricing: LoadedPricing): number {
-  const r = ratesFor(e.model, pricing);
+function priceOf(e: MsgEntry, r: ModelRates | null): number {
   if (!r) return 0;
   return (
     e.input * r.input +
@@ -354,7 +364,11 @@ async function computeSpend(
   // Window: UTC dates, inclusive, ending today.
   const cutoff = days ? new Date(Date.now() - (days - 1) * 86_400_000).toISOString().slice(0, 10) : null;
 
-  const seen = new Set<string>();
+  const loaded: { proj: ProjectSpend; ref: FileRef; spend: FileSpend }[] = [];
+  const best = new Map<string, MsgEntry>();
+  const owner = new Map<string, number>();
+  const projList: ProjectSpend[] = [];
+  const estimated = new Set<string>();
   const seenFiles = new Set<string>();
   const lanes = new Map<SpendLane, LaneSpend>();
   const tiers = new Map<SpendTier, TierSpend>();
@@ -376,11 +390,11 @@ async function computeSpend(
   let last: string | null = null;
 
   for (const dirName of dirNames) {
-    if (isExcludedDir(dirName, excludes)) {
+    const projDir = path.join(logDir, dirName);
+    if (isExcludedDir(dirName, excludes) || (await isExcluded(projDir, excludes))) {
       totals.excludedProjects++;
       continue;
     }
-    const projDir = path.join(logDir, dirName);
     let ents;
     try {
       ents = await readdir(projDir, { withFileTypes: true });
@@ -414,7 +428,10 @@ async function computeSpend(
       delegated: 0,
     };
 
+    projList.push(proj);
+
     for (const ref of refs) {
+      if (await isExcluded(ref.full, excludes)) continue; // a symlink into an excluded project
       let spend: FileSpend;
       try {
         const st = await stat(ref.full);
@@ -436,14 +453,47 @@ async function computeSpend(
       totals.files++;
       if (ref.lane !== "main") totals.nestedFiles++;
       totals.usageLines += spend.usageLines;
-
-      let fileMsgs = 0;
+      const idx = loaded.length;
+      loaded.push({ proj, ref, spend });
+      // Pass 1: one merged entry per id across the corpus, taking the LARGEST
+      // value of each bucket from any copy — a resumed file can hold the full
+      // streamed message where the first file read holds a partial chunk. The
+      // first file to carry the id owns it (lane, project, agent type).
       for (const e of spend.entries) {
-        if (seen.has(e.id)) continue; // replayed in an earlier file: already charged
-        seen.add(e.id);
+        const prev = best.get(e.id);
+        if (!prev) {
+          best.set(e.id, { ...e }); // a copy: cached FileSpend entries are never mutated
+          owner.set(e.id, idx);
+          continue;
+        }
+        prev.input = Math.max(prev.input, e.input);
+        prev.output = Math.max(prev.output, e.output);
+        prev.cacheRead = Math.max(prev.cacheRead, e.cacheRead);
+        prev.cacheWrite5m = Math.max(prev.cacheWrite5m, e.cacheWrite5m);
+        prev.cacheWrite1h = Math.max(prev.cacheWrite1h, e.cacheWrite1h);
+        if (!prev.day) prev.day = e.day;
+        if (!prev.model && e.model) {
+          prev.model = e.model;
+          prev.tier = e.tier;
+        }
+      }
+    }
+  }
+
+  // Pass 2: charge each merged message once, to the file that owns it.
+  for (let idx = 0; idx < loaded.length; idx++) {
+    const { proj, ref, spend } = loaded[idx];
+    {
+      let fileMsgs = 0;
+      for (const fe of spend.entries) {
+        if (owner.get(fe.id) !== idx) continue; // owned by an earlier file
+        owner.delete(fe.id); // a duplicate id later in this same file can't charge twice
+        const e = best.get(fe.id)!;
         if (cutoff && (!e.day || e.day < cutoff)) continue;
-        const cost = priceOf(e, pricing);
+        const r = ratesFor(e.model, pricing);
+        const cost = priceOf(e, r);
         if (e.tier === "other" && e.model) unpriced.add(e.model);
+        if (r?.estimated) estimated.add(e.model);
         fileMsgs++;
 
         totals.cost += cost;
@@ -492,8 +542,8 @@ async function computeSpend(
         agentTypes.get(`${ref.lane}::${ref.agentType}`)!.runs++;
       }
     }
-    if (proj.cost > 0) projects.push(proj);
   }
+  for (const proj of projList) if (proj.cost > 0) projects.push(proj);
 
   // Prune memo entries for vanished files under this logDir (metrics.ts's idiom).
   if (scanned) {
@@ -535,6 +585,7 @@ async function computeSpend(
       .map((p) => ({ ...p, cost: round2(p.cost), delegated: round2(p.delegated) })),
     byDay: [...byDay.keys()].sort().map((date) => ({ date, byLane: roundLanes(byDay.get(date)!) })),
     unpricedModels: [...unpriced].sort(),
+    estimatedModels: [...estimated].sort(),
     pricing: { source: pricing.source, effective: pricing.effective },
   };
   return { value, healthy: scanned };

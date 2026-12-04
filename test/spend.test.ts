@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { buildSpend, clearSpendCache, excludePatterns } from "../server/spend.ts";
+import { DEFAULT_PRICING, ratesFor } from "../server/pricing.ts";
 
 const line = (o: unknown) => JSON.stringify(o);
 
@@ -108,12 +109,14 @@ test("regression: one charge per message.id, each bucket at the model's own rate
     cache_creation_input_tokens: 2_000_000,
     cache_creation: { ephemeral_5m_input_tokens: 1_000_000, ephemeral_1h_input_tokens: 1_000_000 },
   };
-  // Streamed twice in the session, then replayed by a resume into a subagent file.
+  // The file read first holds only a partial streamed chunk (7 output tokens);
+  // a later copy holds the full message. The largest copy must win, and the
+  // charge still lands on the file read first.
   await write(path.join(logDir, PROJ, `${SID}.jsonl`), [
     asst("msg_55", "claude-opus-5-5", { ...u, output_tokens: 7 }),
-    asst("msg_55", "claude-opus-5-5", { ...u, output_tokens: 100_000 }),
   ]);
   await write(path.join(logDir, PROJ, SID, "subagents", "agent-z.jsonl"), [
+    asst("msg_55", "claude-opus-5-5", { ...u, output_tokens: 5 }),
     asst("msg_55", "claude-opus-5-5", { ...u, output_tokens: 100_000 }),
   ]);
   const s = await buildSpend(logDir);
@@ -123,6 +126,31 @@ test("regression: one charge per message.id, each bucket at the model's own rate
   assert.equal(s.totals.usageLines, 3);
   assert.equal(s.totals.cost, 21);
   assert.deepEqual(s.lanes.map((l) => l.lane), ["main"]);
+});
+
+test("regression: no-id lines dedupe by requestId; unlisted ids are flagged estimated; family overrides never beat per-model rates", async () => {
+  clearSpendCache();
+  const logDir = await mkdtemp(path.join(os.tmpdir(), "ccl-spend-"));
+  const noId = (requestId: string, uuid: string, out: number) =>
+    line({ type: "assistant", uuid, requestId, timestamp: "2026-07-01T10:00:00.000Z", message: { role: "assistant", model: "claude-opus-5", usage: { input_tokens: 0, output_tokens: out }, content: [] } });
+  await write(path.join(logDir, PROJ, `${SID}.jsonl`), [
+    noId("req_1", "u1", 3),
+    noId("req_1", "u2", 1_000_000), // same response, second content block
+    asst("m_unlisted", "claude-opus-5-1", { input_tokens: 1_000_000, output_tokens: 0 }),
+  ]);
+  const s = await buildSpend(logDir);
+  // req_1 once: 1M out × $25. claude-opus-5-1 at the opus family rate: 1M in × $5.
+  assert.equal(s.totals.messages, 2);
+  assert.equal(s.totals.cost, 30);
+  assert.deepEqual(s.estimatedModels, ["claude-opus-5-1"]);
+
+  // An OLD-style pricing.json that sets every family must not re-price Haiku 5.5
+  // at Haiku 4.5's rate; a model-id key still overrides that model.
+  const old = { rates: { ...DEFAULT_PRICING }, source: "pricing.json" as const, effective: "2026-08-11", modelRates: {} };
+  assert.equal(ratesFor("claude-haiku-5-5", old)?.input, 0.1);
+  assert.equal(ratesFor("claude-haiku-4-1", old)?.estimated, true);
+  const byId = { ...old, modelRates: { "claude-haiku-5-5": [0.2, 1, 0.25, 0.02] as [number, number, number, number] } };
+  assert.equal(ratesFor("claude-haiku-5-5-20261101", byId)?.input, 0.2);
 });
 
 test("the days window drops older messages, and excluded project dirs are never read", async () => {

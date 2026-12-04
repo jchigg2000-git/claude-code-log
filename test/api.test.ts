@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -152,15 +152,18 @@ test("/api/session clamps limit like /api/journey's days: junk falls back to the
   }
 });
 
-test("regression: CLAUDE_CODE_LOG_EXCLUDE keeps a project out of every route, not just /api/spend", async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "ccl-excl-"));
+test("regression: CLAUDE_CODE_LOG_EXCLUDE can't be bypassed by case, symlinks, logDir placement or URL encoding", async () => {
+  // Made-up names only. Pattern `secretproj`; the excluded project's files are
+  // reached every way the foreman's review found, plus the scanners' own paths.
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "ccl-excl-")));
   const logDir = path.join(root, "projects");
   const repoRoot = path.join(root, "code");
   const keep = path.join(logDir, "-Users-me-Projects-demo");
-  const hide = path.join(logDir, "-Users-me-Projects-secret-thing");
+  const hide = path.join(logDir, "-Users-me-Projects-secretproj");
   await mkdir(keep, { recursive: true });
-  await mkdir(hide, { recursive: true });
-  await mkdir(path.join(repoRoot, "secret-thing"), { recursive: true });
+  await mkdir(path.join(hide, "sub"), { recursive: true });
+  await mkdir(path.join(repoRoot, "secretproj"), { recursive: true });
+  await mkdir(path.join(repoRoot, "demo"), { recursive: true });
   const transcript = (word: string) =>
     [
       JSON.stringify({ type: "user", timestamp: "2026-07-01T10:00:00.000Z", message: { role: "user", content: `find the ${word}` } }),
@@ -169,43 +172,79 @@ test("regression: CLAUDE_CODE_LOG_EXCLUDE keeps a project out of every route, no
   await writeFile(path.join(keep, "s1.jsonl"), transcript("kept"));
   const hidden = path.join(hide, "s2.jsonl");
   await writeFile(hidden, transcript("hidden"));
+  await writeFile(path.join(hide, "sub", "s3.jsonl"), transcript("hidden-sub"));
+  // A file symlink inside a KEPT project, a directory symlink with an innocent
+  // name as a sibling project, a root symlink, and a repo symlink — all into the
+  // excluded project.
+  await symlink(hidden, path.join(keep, "link.jsonl"));
+  await symlink(hide, path.join(logDir, "-Users-me-Projects-alias"));
+  await symlink(hide, path.join(root, "innocent"));
+  await symlink(path.join(repoRoot, "secretproj"), path.join(repoRoot, "alias-repo"));
   const now = Date.now();
   await writeFile(
     path.join(root, "history.jsonl"),
     [
       JSON.stringify({ display: "work on the demo", timestamp: now - 1000, project: "/Users/me/Projects/demo", sessionId: "s1" }),
-      JSON.stringify({ display: "work on the secret", timestamp: now, project: "/Users/me/Projects/secret-thing", sessionId: "s2" }),
+      JSON.stringify({ display: "work on the secret", timestamp: now, project: "/Users/me/Projects/SecretProj", sessionId: "s2" }),
     ].join("\n"),
   );
 
   const prevRoots = process.env.CLAUDE_CODE_LOG_ROOTS;
   const prevExcl = process.env.CLAUDE_CODE_LOG_EXCLUDE;
   process.env.CLAUDE_CODE_LOG_ROOTS = root;
-  process.env.CLAUDE_CODE_LOG_EXCLUDE = "secret";
-  const get = async (route: string, params: Record<string, string>) => {
+  process.env.CLAUDE_CODE_LOG_EXCLUDE = "SecretProj"; // pattern case must not matter either
+  const call = async (url: string) => {
     const r = res();
-    await handleApi(req(`${route}?${new URLSearchParams({ logDir, ...params })}`, "127.0.0.1:5189"), r.res);
+    await handleApi(req(url, "127.0.0.1:5189"), r.res);
     return { status: r.status(), body: r.body() as Record<string, unknown> };
   };
+  const q = (route: string, params: Record<string, string>) => call(`${route}?${new URLSearchParams(params)}`);
+  /** Every character percent-encoded, `times` deep. */
+  const pct = (s: string, times: number): string => {
+    let out = [...s].map((c) => "%" + c.charCodeAt(0).toString(16).padStart(2, "0")).join("");
+    for (let i = 1; i < times; i++) out = out.replace(/%/g, "%25");
+    return out;
+  };
+  const rawSession = (word: string) =>
+    `/api/session?logDir=${encodeURIComponent(logDir)}&file=${encodeURIComponent(logDir + "/-Users-me-Projects-")}${word}${encodeURIComponent("/s2.jsonl")}`;
+
+  // Requests that must be refused outright.
+  const refused: [string, () => ReturnType<typeof call>][] = [
+    ["session, direct", () => q("/api/session", { logDir, file: hidden })],
+    ["session, upper-case dir", () => q("/api/session", { logDir, file: path.join(logDir, "-Users-me-Projects-SECRETPROJ", "s2.jsonl") })],
+    ["session, file symlink in a kept project", () => q("/api/session", { logDir, file: path.join(keep, "link.jsonl") })],
+    ["session, directory symlink", () => q("/api/session", { logDir, file: path.join(logDir, "-Users-me-Projects-alias", "s2.jsonl") })],
+    ["session, URL-encoded once", () => call(rawSession(pct("secretproj", 1)))],
+    ["session, URL-encoded twice", () => call(rawSession(pct("secretproj", 2)))],
+    ["spend, logDir at the excluded project", () => q("/api/spend", { logDir: hide })],
+    ["metrics, logDir inside the excluded project", () => q("/api/metrics", { logDir: path.join(hide, "sub") })],
+    ["search, logDir upper-cased", () => q("/api/search", { logDir: hide.toUpperCase().replace(root.toUpperCase(), root), q: "zebra" })],
+    ["spend, logDir via a symlink", () => q("/api/spend", { logDir: path.join(root, "innocent") })],
+    ["repo, direct", () => q("/api/repo", { logDir, repoRoot, path: path.join(repoRoot, "secretproj") })],
+    ["repo, upper-case", () => q("/api/repo", { logDir, repoRoot, path: path.join(repoRoot, "SECRETPROJ") })],
+    ["repo, symlink", () => q("/api/repo", { logDir, repoRoot, path: path.join(repoRoot, "alias-repo") })],
+  ];
   try {
-    const overview = await get("/api/overview", { repoRoot });
-    const ov = JSON.stringify(overview.body);
-    assert.equal(overview.status, 200);
-    assert.ok(ov.includes("Projects-demo"), "the kept project is listed");
-    assert.ok(!ov.includes("secret"), "neither the excluded log dir nor the excluded repo is listed");
+    for (const [name, run] of refused) {
+      const { status, body } = await run();
+      assert.equal(status, 404, `${name}: expected 404, got ${status} ${JSON.stringify(body).slice(0, 120)}`);
+    }
 
-    const metrics = (await get("/api/metrics", {})).body as { totals: { sessions: number } };
-    assert.equal(metrics.totals.sessions, 1);
-
-    const search = (await get("/api/search", { q: "zebra" })).body as { sessionsSearched: number; results: { file: string }[] };
-    assert.equal(search.sessionsSearched, 1);
-    assert.ok(search.results.every((m) => !m.file.includes("secret")));
-
-    const journey = (await get("/api/journey", { fresh: "1" })).body as { nodes: { name: string }[] };
-    assert.deepEqual(journey.nodes.map((n) => n.name), ["demo"]);
-
-    assert.equal((await get("/api/session", { file: hidden })).status, 404);
-    assert.equal((await get("/api/repo", { repoRoot, path: path.join(repoRoot, "secret-thing") })).status, 404);
+    // Scans over the healthy logDir see the kept project only — never the
+    // file symlink, the directory symlink or the history entry.
+    const scans: [string, Record<string, string>, (b: Record<string, unknown>) => void][] = [
+      ["/api/overview", { repoRoot }, (b) => assert.ok(!/secretproj|alias/i.test(JSON.stringify(b)))],
+      ["/api/metrics", {}, (b) => assert.equal((b.totals as { sessions: number }).sessions, 1)],
+      ["/api/spend", {}, (b) => assert.equal((b.totals as { messages: number }).messages, 1)],
+      ["/api/search", { q: "zebra" }, (b) => assert.equal(b.sessionsSearched, 1)],
+      ["/api/words", {}, (b) => assert.ok(!/secretproj|hidden/i.test(JSON.stringify(b)))],
+      ["/api/journey", { fresh: "1" }, (b) => assert.deepEqual((b.nodes as { name: string }[]).map((n) => n.name), ["demo"])],
+    ];
+    for (const [route, params, check] of scans) {
+      const { status, body } = await q(route, { logDir, ...params });
+      assert.equal(status, 200, route);
+      check(body);
+    }
   } finally {
     if (prevRoots === undefined) delete process.env.CLAUDE_CODE_LOG_ROOTS;
     else process.env.CLAUDE_CODE_LOG_ROOTS = prevRoots;

@@ -190,6 +190,7 @@ function render(body: HTMLElement, d: SpendResult): void {
     "Data Viz reads main-thread transcripts only and counts each streamed line, so its totals differ from these.",
   ];
   if (d.unpricedModels.length) notes.push(`Unpriced models (tokens counted, $0): ${d.unpricedModels.join(", ")}.`);
+  if (d.estimatedModels?.length) notes.push(`Estimated at the family rate (no per-model price listed): ${d.estimatedModels.join(", ")}.`);
   if (d.totals.skippedLarge) notes.push(`${d.totals.skippedLarge} transcript(s) over 1 GB were skipped.`);
   if (d.totals.excludedProjects) notes.push(`${d.totals.excludedProjects} project dir(s) excluded by CLAUDE_CODE_LOG_EXCLUDE.`);
   body.append(el("section", { class: "vz-section" }, el("h2", {}, "How this is counted"), el("ul", { class: "sp-notes" }, ...notes.map((n) => el("li", {}, n)))));
