@@ -2,7 +2,8 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { repoKeysFor } from "./fsScan.ts";
 import { matchRepo, resolveProjectName } from "./projectNames.ts";
-import { loadPricing, ratesFor, type LoadedPricing, type PricingSource } from "./pricing.ts";
+import { loadPricing, ratesFor, type PricingSource } from "./pricing.ts";
+import { mergeUsage, priceUsage, usageRow, type UsageRow } from "./usage.ts";
 import { ttlMemo } from "./memo.ts";
 import { excludePatterns, isExcluded, isExcludedDir, readFileChecked, readdirChecked } from "./exclude.ts";
 
@@ -11,10 +12,11 @@ import { excludePatterns, isExcluded, isExcludedDir, readFileChecked, readdirChe
  * token usage, and an estimated spend. Read-only, like the rest of the API.
  *
  * Cost is an ESTIMATE: per-message token usage from the transcripts priced at
- * public list rates (from {@link loadPricing}, see server/pricing.ts). Prompt-
- * cache reads are priced at the cached rate, so this tracks real billing far
- * better than naive input pricing — but it is still indicative, not an
- * invoice. Rates are overridable (env var or a repo-root `pricing.json`) so
+ * public list rates (from {@link loadPricing}, see server/pricing.ts). Each
+ * message is counted once (deduped by message id across the corpus, largest
+ * copy wins) and priced bucket by bucket exactly as /api/spend prices it
+ * (server/usage.ts), so the two tabs agree on the main-thread figure. It is
+ * still indicative, not an invoice. Rates are overridable (env var or a repo-root `pricing.json`) so
  * the estimate doesn't silently decay as list prices change — see
  * `Metrics.pricing` for which table produced a given result.
  */
@@ -242,9 +244,8 @@ export function clearMetricsCache(): void {
 /**
  * One transcript file's contribution to the corpus rollup — everything
  * computeMetrics accumulates, reduced to this file's share. A pure function of
- * the file's bytes plus the pricing table (which {@link loadPricing} memoizes
- * for the process lifetime — a pricing edit already requires a restart, and a
- * restart also empties this memo, so baking `cost` in here is sound).
+ * the file's bytes: usage is kept as per-message rows and priced at merge
+ * time, after the corpus-wide message-id dedupe.
  *
  * Names and paths are deliberately absent: `resolveProjectName` depends on
  * `repoRoot`, so missions carry only `{seconds, opening}` and the project name
@@ -270,11 +271,14 @@ interface FileAgg {
   lines: number;
   userPrompts: number;
   assistant: number;
-  tokIn: number;
-  tokOut: number;
-  tokCW: number;
-  tokCR: number;
-  cost: number;
+  /**
+   * This file's assistant messages, one row per message id (streamed copies
+   * already folded). Tokens and cost are NOT summed per file: a resumed
+   * session replays earlier messages into a new file, so the rollup dedupes
+   * these rows by id across the whole corpus before pricing them — the same
+   * rule /api/spend uses (server/usage.ts).
+   */
+  usage: UsageRow[];
   first: string | null;
   last: string | null;
   promptChars: number;
@@ -282,8 +286,6 @@ interface FileAgg {
   toolCalls: number;
   workingSec: number;
   dayEvents: Map<string, number>;
-  dayCost: Map<string, number>;
-  modelTokens: Map<string, number>;
   toolCounts: Map<string, number>;
   /** Main-thread work turns; turns never span files (one file = one session). */
   missions: { seconds: number; opening: string }[];
@@ -309,16 +311,12 @@ export function clearMetricsFileCache(): void {
 }
 
 /** Scan one transcript's raw text into its {@link FileAgg} contribution. */
-function scanTranscript(raw: string, pricing: LoadedPricing): FileAgg {
+function scanTranscript(raw: string): FileAgg {
   const agg: FileAgg = {
     lines: 0,
     userPrompts: 0,
     assistant: 0,
-    tokIn: 0,
-    tokOut: 0,
-    tokCW: 0,
-    tokCR: 0,
-    cost: 0,
+    usage: [],
     first: null,
     last: null,
     promptChars: 0,
@@ -326,13 +324,12 @@ function scanTranscript(raw: string, pricing: LoadedPricing): FileAgg {
     toolCalls: 0,
     workingSec: 0,
     dayEvents: new Map(),
-    dayCost: new Map(),
-    modelTokens: new Map(),
     toolCounts: new Map(),
     missions: [],
     agentUses: new Map(),
     agentResults: new Map(),
   };
+  const usageById = new Map<string, UsageRow>();
   // Every tool_result in this file, first occurrence wins; filtered to this
   // file's own dispatches at the end (see the pairing invariant on FileAgg).
   const results = new Map<string, string | null>();
@@ -434,30 +431,15 @@ function scanTranscript(raw: string, pricing: LoadedPricing): FileAgg {
 
     if (type === "assistant" && msg) {
       agg.assistant++;
-      const usage = (msg.usage ?? {}) as Record<string, number>;
-      const ti = usage.input_tokens || 0;
-      const to = usage.output_tokens || 0;
-      const tcw = usage.cache_creation_input_tokens || 0;
-      const tcr = usage.cache_read_input_tokens || 0;
-      agg.tokIn += ti;
-      agg.tokOut += to;
-      agg.tokCW += tcw;
-      agg.tokCR += tcr;
-
-      const model = typeof msg.model === "string" ? msg.model : null;
-      // Per-model rates (server/pricing.ts). Data Viz has no TTL split, so
-      // cache writes price at the 5-minute rate here; /api/spend splits them.
-      const r = ratesFor(model, pricing);
-      let cost = 0;
-      if (r) {
-        cost = (ti * r.input + to * r.output + tcw * r.cacheWrite5m + tcr * r.cacheRead) / 1_000_000;
+      // Usage: one row per message id, streamed copies folded by largest
+      // value per bucket; priced corpus-wide in computeMetrics.
+      const row = usageRow(o);
+      if (row && row.model !== "<synthetic>") {
+        const prev = usageById.get(row.id);
+        if (prev) mergeUsage(prev, row);
+        else usageById.set(row.id, row);
       }
-      agg.cost += cost;
-      if (model) agg.modelTokens.set(model, (agg.modelTokens.get(model) ?? 0) + ti + to + tcw + tcr);
-      if (day) {
-        agg.dayEvents.set(day, (agg.dayEvents.get(day) ?? 0) + 1);
-        agg.dayCost.set(day, (agg.dayCost.get(day) ?? 0) + cost);
-      }
+      if (day) agg.dayEvents.set(day, (agg.dayEvents.get(day) ?? 0) + 1);
 
       if (Array.isArray(msg.content)) {
         for (const b of msg.content) {
@@ -471,6 +453,7 @@ function scanTranscript(raw: string, pricing: LoadedPricing): FileAgg {
     }
   }
   closeTurn(); // flush the final turn of the session
+  agg.usage = [...usageById.values()];
 
   for (const [id, ts] of results) {
     if (agg.agentUses.has(id)) agg.agentResults.set(id, ts);
@@ -511,7 +494,8 @@ async function computeMetrics(
   try {
     dirNames = (await readdirChecked(logDir, { withFileTypes: true }))
       .filter((e) => e.isDirectory() && !isExcludedDir(e.name, excludes))
-      .map((e) => e.name);
+      .map((e) => e.name)
+      .sort();
   } catch {
     // A transient ENOENT/EACCES/FS race must not get cached as an empty result for the whole TTL.
     dirNames = [];
@@ -523,6 +507,10 @@ async function computeMetrics(
   const dayCost = new Map<string, number>();
   const modelTokens = new Map<string, number>();
   const toolCounts = new Map<string, number>();
+  // Corpus-wide usage dedupe: one merged row per message id (largest copy of
+  // each bucket), charged to the project whose file carried it first — the
+  // same rule /api/spend applies.
+  const bestUsage = new Map<string, { row: UsageRow; owner: Acc }>();
   let scaffoldCount = 0;
   let firstTs: string | null = null;
   let lastTs: string | null = null;
@@ -548,7 +536,9 @@ async function computeMetrics(
     if (await isExcluded(projDir, excludes)) continue;
     let files: string[];
     try {
-      files = (await readdirChecked(projDir)).filter((f) => f.endsWith(".jsonl"));
+      // Sorted, like spend.ts: which file (and project) owns a replayed
+      // message must not depend on readdir order.
+      files = (await readdirChecked(projDir)).filter((f) => f.endsWith(".jsonl")).sort();
     } catch {
       continue;
     }
@@ -591,7 +581,7 @@ async function computeMetrics(
         if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
           agg = hit.agg; // unchanged file: stat only, no read, no parse
         } else {
-          agg = scanTranscript(await readFileChecked(full, "utf8"), pricing);
+          agg = scanTranscript(await readFileChecked(full, "utf8"));
           fileAggCache.set(full, { mtimeMs: st.mtimeMs, size: st.size, agg });
         }
         seenFiles.add(full);
@@ -606,11 +596,11 @@ async function computeMetrics(
       a.lines += agg.lines;
       a.userPrompts += agg.userPrompts;
       a.assistant += agg.assistant;
-      a.tokIn += agg.tokIn;
-      a.tokOut += agg.tokOut;
-      a.tokCW += agg.tokCW;
-      a.tokCR += agg.tokCR;
-      a.cost += agg.cost;
+      for (const u of agg.usage) {
+        const prev = bestUsage.get(u.id);
+        if (prev) mergeUsage(prev.row, u);
+        else bestUsage.set(u.id, { row: { ...u }, owner: a }); // a copy: memoized rows are never mutated
+      }
       if (agg.first) {
         if (!a.first || agg.first < a.first) a.first = agg.first;
         if (!firstTs || agg.first < firstTs) firstTs = agg.first;
@@ -624,14 +614,25 @@ async function computeMetrics(
       totalToolCalls += agg.toolCalls;
       workingSec += agg.workingSec;
       for (const [day, n] of agg.dayEvents) dayEvents.set(day, (dayEvents.get(day) ?? 0) + n);
-      for (const [day, c] of agg.dayCost) dayCost.set(day, (dayCost.get(day) ?? 0) + c);
-      for (const [model, n] of agg.modelTokens) modelTokens.set(model, (modelTokens.get(model) ?? 0) + n);
       for (const [nm, n] of agg.toolCounts) toolCounts.set(nm, (toolCounts.get(nm) ?? 0) + n);
       for (const m of agg.missions) allMissions.push({ seconds: m.seconds, opening: m.opening, project: a.name, file: full });
       for (const [id, use] of agg.agentUses) agentUses.set(id, use);
       for (const [id, ts] of agg.agentResults) if (!agentResults.has(id)) agentResults.set(id, ts);
     }
     projects.push(a);
+  }
+
+  // Price each deduped message once, to the project that owns it.
+  for (const { row: u, owner: a } of bestUsage.values()) {
+    const cw = u.cacheWrite5m + u.cacheWrite1h;
+    const cost = priceUsage(u, ratesFor(u.model, pricing));
+    a.tokIn += u.input;
+    a.tokOut += u.output;
+    a.tokCW += cw;
+    a.tokCR += u.cacheRead;
+    a.cost += cost;
+    if (u.model) modelTokens.set(u.model, (modelTokens.get(u.model) ?? 0) + u.input + u.output + cw + u.cacheRead);
+    if (u.day) dayCost.set(u.day, (dayCost.get(u.day) ?? 0) + cost);
   }
 
   // Drop memo entries for files that vanished from THIS logDir (deleted, or

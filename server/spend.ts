@@ -2,7 +2,8 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { repoKeysFor } from "./fsScan.ts";
 import { matchRepo, resolveProjectName } from "./projectNames.ts";
-import { family, loadPricing, ratesFor, type ModelFamily, type ModelRates, type PricingSource } from "./pricing.ts";
+import { loadPricing, ratesFor, type ModelFamily, type PricingSource } from "./pricing.ts";
+import { mergeUsage, priceUsage, usageRow, type UsageRow } from "./usage.ts";
 import { ttlMemo } from "./memo.ts";
 import { excludePatterns, isExcluded, isExcludedDir, readFileChecked, readdirChecked } from "./exclude.ts";
 
@@ -131,37 +132,15 @@ const SIZE_CAP = 1024 * 1024 * 1024;
 /** Nested session dirs are walked at most this deep below `<session-id>/`. */
 const MAX_DEPTH = 5;
 
-/** One deduped assistant message inside one file. */
-interface MsgEntry {
-  id: string;
-  day: string;
-  tier: SpendTier;
-  model: string;
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite5m: number;
-  cacheWrite1h: number;
-}
+/** One deduped assistant message inside one file (server/usage.ts). */
+type MsgEntry = UsageRow;
 
 interface FileSpend {
   entries: MsgEntry[];
   usageLines: number;
 }
 
-/** Day strings repeat millions of times; intern them so entries share one copy. */
-const dayIntern = new Map<string, string>();
-function intern(day: string): string {
-  const hit = dayIntern.get(day);
-  if (hit) return hit;
-  dayIntern.set(day, day);
-  return day;
-}
-
-const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
-
 const USAGE = Buffer.from('"usage":');
-let noIdSeq = 0;
 const NL = 0x0a;
 
 /**
@@ -188,57 +167,17 @@ export function scanSpendBuffer(buf: Buffer): FileSpend {
     } catch {
       continue; // malformed/partial line — skipped like everywhere else
     }
-    if (!o || typeof o !== "object" || o.type !== "assistant") continue;
-    const msg = o.message && typeof o.message === "object" ? (o.message as Record<string, unknown>) : null;
-    const usage = msg?.usage && typeof msg.usage === "object" ? (msg.usage as Record<string, unknown>) : null;
-    if (!msg || !usage) continue;
+    if (!o || typeof o !== "object") continue;
+    const row = usageRow(o);
+    if (!row) continue;
     usageLines++;
-    // message.id first; without one, the API requestId, which every streamed
-    // line of one response shares (a per-line uuid would charge each block).
-    const id =
-      typeof msg.id === "string" && msg.id
-        ? msg.id
-        : typeof o.requestId === "string" && o.requestId
-          ? `req:${o.requestId}`
-          : typeof o.uuid === "string" && o.uuid
-            ? o.uuid
-            : `noid:${++noIdSeq}`; // no id at all: unique corpus-wide, never merged
-    const model = typeof msg.model === "string" ? msg.model : "";
     // Claude Code's synthetic placeholder rows carry no billed tokens.
-    if (model === "<synthetic>") continue;
-    const ts = typeof o.timestamp === "string" ? o.timestamp : "";
-    const split = usage.cache_creation && typeof usage.cache_creation === "object"
-      ? (usage.cache_creation as Record<string, unknown>)
-      : null;
-    const cw = num(usage.cache_creation_input_tokens);
-    const cw5 = split ? num(split.ephemeral_5m_input_tokens) : 0;
-    const cw1 = split ? num(split.ephemeral_1h_input_tokens) : cw;
-    const next = {
-      input: num(usage.input_tokens),
-      output: num(usage.output_tokens),
-      cacheRead: num(usage.cache_read_input_tokens),
-      cacheWrite5m: cw5,
-      cacheWrite1h: cw1,
-    };
-    const prev = byId.get(id);
-    if (prev) {
-      // Streamed blocks of one message: same request, the last has the full
-      // output count. Max per field is order-independent.
-      prev.input = Math.max(prev.input, next.input);
-      prev.output = Math.max(prev.output, next.output);
-      prev.cacheRead = Math.max(prev.cacheRead, next.cacheRead);
-      prev.cacheWrite5m = Math.max(prev.cacheWrite5m, next.cacheWrite5m);
-      prev.cacheWrite1h = Math.max(prev.cacheWrite1h, next.cacheWrite1h);
-      if (!prev.day && ts.length >= 10) prev.day = intern(ts.slice(0, 10));
-      continue;
-    }
-    byId.set(id, {
-      id,
-      day: ts.length >= 10 ? intern(ts.slice(0, 10)) : "",
-      tier: family(model) ?? "other",
-      model,
-      ...next,
-    });
+    if (row.model === "<synthetic>") continue;
+    const prev = byId.get(row.id);
+    // Streamed blocks of one message: same request, the last has the full
+    // output count. Max per field is order-independent.
+    if (prev) mergeUsage(prev, row);
+    else byId.set(row.id, row);
   }
   return { entries: [...byId.values()], usageLines };
 }
@@ -322,22 +261,6 @@ async function walkNested(dir: string, rel: string, depth: number, out: { full: 
     if (e.isDirectory()) await walkNested(full, r, depth + 1, out);
     else if (e.isFile() && e.name.endsWith(".jsonl")) out.push({ full, rel: r });
   }
-}
-
-/**
- * USD for one message at its own model's rates (server/pricing.ts
- * `ratesFor`), every bucket at its own rate: cache reads and both cache-write
- * TTLs are never priced at the input rate.
- */
-function priceOf(e: MsgEntry, r: ModelRates | null): number {
-  if (!r) return 0;
-  return (
-    e.input * r.input +
-    e.output * r.output +
-    e.cacheRead * r.cacheRead +
-    e.cacheWrite5m * r.cacheWrite5m +
-    e.cacheWrite1h * r.cacheWrite1h
-  ) / 1_000_000;
 }
 
 const zeroLanes = (): Record<SpendLane, number> => ({ main: 0, subagent: 0, workflow: 0, nested: 0 });
@@ -470,16 +393,7 @@ async function computeSpend(
           owner.set(e.id, idx);
           continue;
         }
-        prev.input = Math.max(prev.input, e.input);
-        prev.output = Math.max(prev.output, e.output);
-        prev.cacheRead = Math.max(prev.cacheRead, e.cacheRead);
-        prev.cacheWrite5m = Math.max(prev.cacheWrite5m, e.cacheWrite5m);
-        prev.cacheWrite1h = Math.max(prev.cacheWrite1h, e.cacheWrite1h);
-        if (!prev.day) prev.day = e.day;
-        if (!prev.model && e.model) {
-          prev.model = e.model;
-          prev.tier = e.tier;
-        }
+        mergeUsage(prev, e);
       }
     }
   }
@@ -495,7 +409,7 @@ async function computeSpend(
         const e = best.get(fe.id)!;
         if (cutoff && (!e.day || e.day < cutoff)) continue;
         const r = ratesFor(e.model, pricing);
-        const cost = priceOf(e, r);
+        const cost = priceUsage(e, r);
         if (e.tier === "other" && e.model) unpriced.add(e.model);
         if (r?.estimated) estimated.add(e.model);
         fileMsgs++;

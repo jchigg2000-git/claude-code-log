@@ -6,6 +6,7 @@ import path from "node:path";
 
 import { buildMetrics, clearMetricsCache, clearMetricsFileCache, isScaffold } from "../server/metrics.ts";
 import { DEFAULT_PRICING, family } from "../server/pricing.ts";
+import { buildSpend, clearSpendCache } from "../server/spend.ts";
 
 const line = (o: unknown) => JSON.stringify(o);
 
@@ -48,11 +49,49 @@ test("cost is per-model list pricing across all four token buckets", async () =>
   });
 
   const m = await buildMetrics(logDir);
-  // 1M*5 + 100k*25 + 200k*6.25 + 10M*0.5, all per 1M tokens.
-  assert.equal(m.totals.cost, 13.75);
+  // 1M*5 + 100k*25 + 200k*10 + 10M*0.5, all per 1M tokens. A cache write
+  // with no TTL split is priced as 1-hour (2× input), as /api/spend does.
+  assert.equal(m.totals.cost, 14.5);
   assert.equal(m.totals.tokIn, 1_000_000);
   assert.equal(m.totals.tokCacheRead, 10_000_000);
   assert.equal(m.pricing.source, "built-in");
+});
+
+test("Data Viz counts each message once and prices it like /api/spend", async () => {
+  // One opus-5 message streamed as two lines (partial then full output),
+  // with a TTL-split cache write, then replayed into a resumed session file.
+  const usage = (output: number) => ({
+    input_tokens: 1_000_000,
+    output_tokens: output,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 2_000_000,
+    cache_creation: { ephemeral_5m_input_tokens: 1_000_000, ephemeral_1h_input_tokens: 1_000_000 },
+  });
+  const msg = (output: number) =>
+    line({
+      type: "assistant",
+      timestamp: "2026-07-01T10:00:00.000Z",
+      message: { id: "msg_1", role: "assistant", model: "claude-opus-5", usage: usage(output), content: [{ type: "text", text: "x" }] },
+    });
+  const logDir = await corpus({
+    [PROJ]: {
+      "a.jsonl": [msg(5), msg(100_000)],
+      "b.jsonl": [msg(100_000)],
+    },
+  });
+
+  const m = await buildMetrics(logDir);
+  // Once: 1M*5 + 100k*25 + 1M*6.25 (5-minute) + 1M*10 (1-hour), per 1M tokens.
+  assert.equal(m.totals.cost, 23.75);
+  assert.equal(m.totals.tokIn, 1_000_000);
+  assert.equal(m.totals.tokOut, 100_000);
+  assert.equal(m.totals.tokCacheWrite, 2_000_000);
+  assert.deepEqual(m.byDay.map((d) => d.cost), [23.75]);
+  assert.deepEqual(m.models, [{ model: "claude-opus-5", tokens: 3_100_000 }]);
+
+  clearSpendCache();
+  const s = await buildSpend(logDir);
+  assert.equal(m.totals.cost, s.totals.cost, "Data Viz and Spend agree on a main-thread-only corpus");
 });
 
 test("Fable 5.2 prices at its own $8/$40 rate, not the fable family's", async () => {
@@ -64,11 +103,13 @@ test("Fable 5.2 prices at its own $8/$40 rate, not the fable family's", async ()
           timestamp: "2026-11-16T10:00:00.000Z",
           message: {
             role: "assistant",
+            id: "msg_fable52",
             model: "claude-fable-5-2",
             usage: {
               input_tokens: 1_000_000,
               output_tokens: 100_000,
               cache_creation_input_tokens: 200_000,
+              cache_creation: { ephemeral_5m_input_tokens: 100_000, ephemeral_1h_input_tokens: 100_000 },
               cache_read_input_tokens: 10_000_000,
             },
             content: [{ type: "text", text: "x" }],
@@ -79,8 +120,8 @@ test("Fable 5.2 prices at its own $8/$40 rate, not the fable family's", async ()
   });
 
   const m = await buildMetrics(logDir);
-  // 1M*8 + 100k*40 + 200k*10 + 10M*0.2, all per 1M tokens.
-  assert.equal(m.totals.cost, 16);
+  // 1M*8 + 100k*40 + 100k*10 (5-minute) + 100k*16 (1-hour) + 10M*0.2, all per 1M tokens.
+  assert.equal(m.totals.cost, 16.6);
 });
 
 test("an unrecognized model contributes tokens but no cost", async () => {
