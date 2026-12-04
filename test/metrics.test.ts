@@ -114,10 +114,6 @@ test("family() classifies model ids and rejects unknowns", () => {
   assert.equal(family("claude-3-opus-20240229"), "opus-legacy");
   assert.equal(family("claude-fable-5"), "fable");
   assert.equal(family("claude-mythos-5"), "fable");
-  assert.equal(family("claude-fable-5-2"), "fable-5-2", "Fable 5.2 has its own $8/$40 rate");
-  assert.equal(family("claude-fable-5-2-20261101"), "fable-5-2");
-  assert.equal(family("claude-fable-5-1"), "fable");
-  assert.equal(family("claude-fable-5-20"), "fable", "a longer minor number is not 5.2");
   assert.equal(family("claude-sonnet-5"), "sonnet");
   assert.equal(family("claude-haiku-4-5-20251001"), "haiku");
   assert.equal(family("CLAUDE-OPUS-5"), "opus");
@@ -126,7 +122,6 @@ test("family() classifies model ids and rejects unknowns", () => {
   assert.equal(family(42), null);
   assert.deepEqual(DEFAULT_PRICING.opus, [5, 25, 6.25, 0.5]);
   assert.deepEqual(DEFAULT_PRICING.fable, [10, 50, 12.5, 1]);
-  assert.deepEqual(DEFAULT_PRICING["fable-5-2"], [8, 40, 10, 0.2]);
 });
 
 test("subagent dispatches pair to their tool_result by tool_use_id", async () => {

@@ -7,8 +7,9 @@ import { renderJourney } from "./views/journey.ts";
 import { renderSearch } from "./views/search.ts";
 import { renderSession } from "./views/session.ts";
 import { renderWords } from "./views/words.ts";
+import { renderSpend } from "./views/spend.ts";
 import { openSettings } from "./views/settings.ts";
-import { invalidateMetrics, invalidateJourney, invalidateWords, invalidateRepo } from "./api.ts";
+import { invalidateMetrics, invalidateJourney, invalidateWords, invalidateRepo, invalidateSpend } from "./api.ts";
 import { sessionBackLink, sameRepoPage } from "./routes.ts";
 import { runViewTeardown } from "./viewLifecycle.ts";
 import { mountView, startRoute, isCurrentRoute } from "./mount.ts";
@@ -61,6 +62,8 @@ async function route(opts: { preserveScroll?: boolean; refresh?: boolean } = {})
     await mount(renderJourney);
   } else if (pathPart === "/words") {
     await mount(renderWords);
+  } else if (pathPart === "/spend") {
+    await mount(renderSpend);
   } else {
     await mount(renderOverview);
   }
@@ -83,11 +86,13 @@ function syncNav(pathPart: string): void {
       (a.dataset.route === "viz" && pathPart === "/viz") ||
       (a.dataset.route === "journey" && pathPart === "/journey") ||
       (a.dataset.route === "words" && pathPart === "/words") ||
+      (a.dataset.route === "spend" && pathPart === "/spend") ||
       (a.dataset.route === "repos" &&
         pathPart !== "/profile" &&
         pathPart !== "/viz" &&
         pathPart !== "/journey" &&
         pathPart !== "/words" &&
+        pathPart !== "/spend" &&
         pathPart !== "/search" &&
         pathPart !== "/session");
     a.classList.toggle("active", active);
@@ -117,6 +122,7 @@ async function refreshInPlace(): Promise<void> {
   invalidateMetrics();
   invalidateJourney();
   invalidateWords();
+  invalidateSpend();
   invalidateRepo();
   try {
     await route({ preserveScroll: true, refresh: true });

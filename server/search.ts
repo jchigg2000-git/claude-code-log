@@ -1,4 +1,4 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import type { TimelineEvent } from "./jsonl.ts";
 import { decodeProjectDirApprox } from "./paths.ts";
@@ -6,6 +6,7 @@ import { repoKeysFor } from "./fsScan.ts";
 import { resolveProjectPath } from "./projectNames.ts";
 import { peekSearchable, putSearchable, type SearchableEvent } from "./transcriptCache.ts";
 import { ttlMemo } from "./memo.ts";
+import { excludePatterns, isExcluded, isExcludedDir, readFileChecked, readdirChecked } from "./exclude.ts";
 
 export interface SearchMatch {
   file: string;
@@ -66,9 +67,11 @@ export interface SearchSession {
  */
 export async function enumerateSessions(logDir: string): Promise<SearchSession[]> {
   let dirNames: string[];
+  // CLAUDE_CODE_LOG_EXCLUDE: never opened (Search and Words read only what this returns).
+  const excludes = excludePatterns();
   try {
-    dirNames = (await readdir(logDir, { withFileTypes: true }))
-      .filter((e) => e.isDirectory())
+    dirNames = (await readdirChecked(logDir, { withFileTypes: true }))
+      .filter((e) => e.isDirectory() && !isExcludedDir(e.name, excludes))
       .map((e) => e.name);
   } catch {
     return [];
@@ -77,15 +80,17 @@ export async function enumerateSessions(logDir: string): Promise<SearchSession[]
   const out: SearchSession[] = [];
   for (const dirName of dirNames) {
     const projDir = path.join(logDir, dirName);
+    if (await isExcluded(projDir, excludes)) continue;
     let files: string[];
     try {
-      files = (await readdir(projDir)).filter((f) => f.endsWith(".jsonl"));
+      files = (await readdirChecked(projDir)).filter((f) => f.endsWith(".jsonl"));
     } catch {
       continue;
     }
     const approxPath = decodeProjectDirApprox(dirName);
     for (const f of files) {
       const full = path.join(projDir, f);
+      if (await isExcluded(full, excludes)) continue; // a symlink into an excluded project
       try {
         const st = await stat(full);
         out.push({
@@ -225,7 +230,7 @@ export async function buildSearch(
         if (!events) {
           let raw: string;
           try {
-            raw = await readFile(session.file, "utf8");
+            raw = await readFileChecked(session.file, "utf8");
           } catch {
             return null; // deleted mid-scan / unreadable — skip, same as before
           }

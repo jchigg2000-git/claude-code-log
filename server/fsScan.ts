@@ -1,8 +1,9 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { countLinesAndPreview } from "./jsonl.ts";
 import { encodeProjectDir, decodeProjectDirApprox, safeResolveReal } from "./paths.ts";
 import { buildRepoKeys, matchRepo, type RepoKey } from "./projectNames.ts";
+import { excludePatterns, isExcluded, isExcludedDir, readFileChecked, readdirChecked } from "./exclude.ts";
 
 export interface SessionMeta {
   id: string;
@@ -68,7 +69,7 @@ export function clearLineCountCache(): void {
 
 async function listDirs(dir: string): Promise<string[]> {
   try {
-    const entries = await readdir(dir, { withFileTypes: true });
+    const entries = await readdirChecked(dir, { withFileTypes: true });
     return entries.filter((e) => e.isDirectory()).map((e) => e.name);
   } catch {
     return [];
@@ -95,13 +96,16 @@ export async function scanLogProjects(
 ): Promise<LogProject[]> {
   const dirNames = await listDirs(logDir);
   const projects: LogProject[] = [];
+  const excludes = excludePatterns();
 
   for (const dirName of dirNames) {
+    if (isExcludedDir(dirName, excludes)) continue; // CLAUDE_CODE_LOG_EXCLUDE: never opened
     if (dirFilter && !dirFilter(dirName)) continue;
     const projDir = path.join(logDir, dirName);
+    if (await isExcluded(projDir, excludes)) continue;
     let files: string[];
     try {
-      files = (await readdir(projDir)).filter((f) => f.endsWith(".jsonl"));
+      files = (await readdirChecked(projDir)).filter((f) => f.endsWith(".jsonl"));
     } catch {
       continue;
     }
@@ -112,6 +116,7 @@ export async function scanLogProjects(
 
     for (const f of files) {
       const full = path.join(projDir, f);
+      if (await isExcluded(full, excludes)) continue; // a symlink into an excluded project
       let st;
       try {
         st = await stat(full);
@@ -127,7 +132,7 @@ export async function scanLogProjects(
           preview = cached.preview;
         } else {
           try {
-            const scanned = countLinesAndPreview(await readFile(full, "utf8"));
+            const scanned = countLinesAndPreview(await readFileChecked(full, "utf8"));
             count = scanned.count;
             preview = scanned.preview;
             lineCountCache.set(full, { mtimeMs: st.mtimeMs, size: st.size, count, preview });
@@ -153,9 +158,11 @@ export async function crawlRepos(repoRoot: string): Promise<{ name: string; path
   const found = new Map<string, { name: string; path: string; hasGit: boolean }>();
 
   const level1 = await listDirs(repoRoot);
+  const excludes = excludePatterns();
   for (const name of level1) {
     if (name.startsWith(".") || SKIP_DIRS.has(name)) continue;
     const full = path.join(repoRoot, name);
+    if (await isExcluded(full, excludes)) continue; // never stat'd or listed
     const hasGit = await exists(path.join(full, ".git"));
     found.set(full, { name, path: full, hasGit });
 
@@ -164,6 +171,7 @@ export async function crawlRepos(repoRoot: string): Promise<{ name: string; path
       for (const sub of await listDirs(full)) {
         if (sub.startsWith(".") || SKIP_DIRS.has(sub)) continue;
         const subFull = path.join(full, sub);
+        if (await isExcluded(subFull, excludes)) continue;
         if (await exists(path.join(subFull, ".git"))) {
           found.set(subFull, { name: `${name}/${sub}`, path: subFull, hasGit: true });
         }
@@ -256,7 +264,8 @@ async function readSpec(
   try {
     const contained = await safeResolveReal(base, file);
     if (!contained) return null;
-    const content = await readFile(contained, "utf8");
+    if (await isExcluded(contained)) return null; // e.g. a CLAUDE.md symlinked into an excluded repo
+    const content = await readFileChecked(contained, "utf8");
     return { name, kind, content };
   } catch {
     return null;

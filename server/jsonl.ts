@@ -1,4 +1,5 @@
-import { open, readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
+import { openChecked, readFileChecked } from "./exclude.ts";
 
 export interface TimelineEvent {
   ts: string | null;
@@ -95,7 +96,7 @@ export async function readTranscriptCapped(
   try {
     if (sizeBytes > sizeCap) {
       // Head-only read: never hold more than the cap in memory.
-      const fh = await open(file, "r");
+      const fh = await openChecked(file);
       try {
         const buf = Buffer.alloc(sizeCap);
         ({ bytesRead: readBytes } = await fh.read(buf, 0, sizeCap, 0));
@@ -108,7 +109,7 @@ export async function readTranscriptCapped(
         await fh.close();
       }
     } else {
-      raw = await readFile(file, "utf8");
+      raw = await readFileChecked(file, "utf8");
       readBytes = sizeBytes;
     }
   } catch {

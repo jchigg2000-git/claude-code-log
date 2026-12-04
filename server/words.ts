@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFileChecked } from "./exclude.ts";
 import path from "node:path";
 import { parseTranscriptText, type TimelineEvent } from "./jsonl.ts";
 import { enumerateSessions, type SearchSession } from "./search.ts";
@@ -284,7 +284,7 @@ async function mineFile(session: SearchSession): Promise<FileMine | null> {
   if (hit && hit.mtimeMs === session.mtimeMs && hit.size === session.size) return hit.mine;
   let raw: string;
   try {
-    raw = await readFile(session.file, "utf8");
+    raw = await readFileChecked(session.file, "utf8");
   } catch {
     return null; // deleted mid-scan / unreadable — skip, and don't memoize
   }

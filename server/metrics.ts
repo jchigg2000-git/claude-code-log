@@ -1,9 +1,10 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { repoKeysFor } from "./fsScan.ts";
 import { matchRepo, resolveProjectName } from "./projectNames.ts";
-import { family, loadPricing, type LoadedPricing, type PricingSource } from "./pricing.ts";
+import { loadPricing, ratesFor, type LoadedPricing, type PricingSource } from "./pricing.ts";
 import { ttlMemo } from "./memo.ts";
+import { excludePatterns, isExcluded, isExcludedDir, readFileChecked, readdirChecked } from "./exclude.ts";
 
 /**
  * Corpus-wide metrics derived from the raw `.jsonl` transcripts: volume, pace,
@@ -444,11 +445,12 @@ function scanTranscript(raw: string, pricing: LoadedPricing): FileAgg {
       agg.tokCR += tcr;
 
       const model = typeof msg.model === "string" ? msg.model : null;
-      const fam = family(model);
+      // Per-model rates (server/pricing.ts). Data Viz has no TTL split, so
+      // cache writes price at the 5-minute rate here; /api/spend splits them.
+      const r = ratesFor(model, pricing);
       let cost = 0;
-      if (fam) {
-        const [pi, po, pcw, pcr] = pricing.rates[fam];
-        cost = (ti * pi + to * po + tcw * pcw + tcr * pcr) / 1_000_000;
+      if (r) {
+        cost = (ti * r.input + to * r.output + tcw * r.cacheWrite5m + tcr * r.cacheRead) / 1_000_000;
       }
       agg.cost += cost;
       if (model) agg.modelTokens.set(model, (agg.modelTokens.get(model) ?? 0) + ti + to + tcw + tcr);
@@ -505,9 +507,10 @@ async function computeMetrics(
 
   let dirNames: string[];
   let scanned = true;
+  const excludes = excludePatterns();
   try {
-    dirNames = (await readdir(logDir, { withFileTypes: true }))
-      .filter((e) => e.isDirectory())
+    dirNames = (await readdirChecked(logDir, { withFileTypes: true }))
+      .filter((e) => e.isDirectory() && !isExcludedDir(e.name, excludes))
       .map((e) => e.name);
   } catch {
     // A transient ENOENT/EACCES/FS race must not get cached as an empty result for the whole TTL.
@@ -542,9 +545,10 @@ async function computeMetrics(
   for (const dirName of dirNames) {
     const scaffold = isScaffold(dirName);
     const projDir = path.join(logDir, dirName);
+    if (await isExcluded(projDir, excludes)) continue;
     let files: string[];
     try {
-      files = (await readdir(projDir)).filter((f) => f.endsWith(".jsonl"));
+      files = (await readdirChecked(projDir)).filter((f) => f.endsWith(".jsonl"));
     } catch {
       continue;
     }
@@ -575,6 +579,7 @@ async function computeMetrics(
 
     for (const f of files) {
       const full = path.join(projDir, f);
+      if (await isExcluded(full, excludes)) continue; // a symlink into an excluded project
       let agg: FileAgg;
       try {
         const st = await stat(full);
@@ -586,7 +591,7 @@ async function computeMetrics(
         if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
           agg = hit.agg; // unchanged file: stat only, no read, no parse
         } else {
-          agg = scanTranscript(await readFile(full, "utf8"), pricing);
+          agg = scanTranscript(await readFileChecked(full, "utf8"), pricing);
           fileAggCache.set(full, { mtimeMs: st.mtimeMs, size: st.size, agg });
         }
         seenFiles.add(full);

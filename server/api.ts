@@ -4,8 +4,10 @@ import { buildMetrics, clearMetricsCache } from "./metrics.ts";
 import { buildJourney, clearJourneyCache } from "./journey.ts";
 import { buildSearch } from "./search.ts";
 import { buildWords, clearWordsCache } from "./words.ts";
+import { buildSpend, clearSpendCache } from "./spend.ts";
 import { readTranscriptCapped, TRANSCRIPT_EVENT_CAP } from "./jsonl.ts";
 import { resolveRoot, safeResolveReal } from "./paths.ts";
+import { isExcluded } from "./exclude.ts";
 
 function send(res: ServerResponse, status: number, body: unknown): void {
   const json = JSON.stringify(body);
@@ -32,11 +34,18 @@ async function root(
   url: URL,
   param: "logDir" | "repoRoot",
 ): Promise<string | null> {
-  const resolved = await resolveRoot(url.searchParams.get(param) ?? "");
+  const raw = url.searchParams.get(param) ?? "";
+  const resolved = await resolveRoot(raw);
   if (!resolved) {
     send(res, 400, {
       error: `${param} must be a directory inside your home directory (or a path listed in CLAUDE_CODE_LOG_ROOTS)`,
     });
+    return null;
+  }
+  // A root that IS (or sits inside) an excluded project would hand every file
+  // in it to the scanners; refuse it outright. The scanners also check each file.
+  if ((await isExcluded(raw)) || (await isExcluded(resolved))) {
+    send(res, 404, { error: `${param} is excluded by CLAUDE_CODE_LOG_EXCLUDE` });
     return null;
   }
   return resolved;
@@ -148,6 +157,10 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         send(res, 400, { error: "repo path is outside the configured base root" });
         return true;
       }
+      if ((await isExcluded(rawPath)) || (await isExcluded(repoPath))) {
+        send(res, 404, { error: "excluded by CLAUDE_CODE_LOG_EXCLUDE" });
+        return true;
+      }
       send(res, 200, await buildRepoDetail(repoPath, name, logDir));
       return true;
     }
@@ -192,6 +205,19 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       return true;
     }
 
+    if (url.pathname === "/api/spend") {
+      const logDir = await root(res, url, "logDir");
+      if (logDir === null) return true;
+      const repoRoot = await optionalRoot(res, url, "repoRoot");
+      if (repoRoot === null) return true;
+      // `days` windows every figure; absent/junk means the whole corpus. Capped like /api/journey.
+      const daysRaw = Number(url.searchParams.get("days"));
+      const days = Number.isFinite(daysRaw) && daysRaw > 0 ? Math.min(3650, Math.floor(daysRaw)) : null;
+      if (fresh) clearSpendCache();
+      send(res, 200, await buildSpend(logDir, repoRoot, days));
+      return true;
+    }
+
     if (url.pathname === "/api/session") {
       const logDir = await root(res, url, "logDir");
       if (logDir === null) return true;
@@ -199,6 +225,12 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       const file = await safeResolveReal(logDir, rawFile);
       if (!file || !file.endsWith(".jsonl")) {
         send(res, 400, { error: "session file is outside the configured log location" });
+        return true;
+      }
+      // isExcluded checks the caller's spelling (any case, URL-decoded) and the
+      // real path behind every symlink, before the file is opened.
+      if ((await isExcluded(rawFile)) || (await isExcluded(file))) {
+        send(res, 404, { error: "excluded by CLAUDE_CODE_LOG_EXCLUDE" });
         return true;
       }
       // `limit` can lower the event cap but never raise it — clamped the same

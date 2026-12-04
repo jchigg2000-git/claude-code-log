@@ -1,7 +1,7 @@
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { ttlMemo } from "./memo.ts";
 import { allowedRoots, safeResolve } from "./paths.ts";
+import { excludePatterns, matchesExclude, readFileChecked } from "./exclude.ts";
 
 /**
  * Reconstruct the project→project journey from `~/.claude/history.jsonl` — the
@@ -144,7 +144,7 @@ async function computeJourney(
   let historyFound = true;
   try {
     if (!historyAllowed) throw new Error("history.jsonl resolves outside the allowed roots");
-    raw = await readFile(historyPath, "utf8");
+    raw = await readFileChecked(historyPath, "utf8");
   } catch {
     // Not an error: plenty of machines have no history file. Report it as a
     // degraded state instead of throwing, and let the client say so plainly.
@@ -153,6 +153,7 @@ async function computeJourney(
   }
 
   const cutoff = Date.now() - windowDays * 86_400_000;
+  const excludes = excludePatterns(); // CLAUDE_CODE_LOG_EXCLUDE: excluded projects never appear
   const entries: (HistEntry & { id: string; name: string })[] = [];
   for (const line of raw.split("\n")) {
     const s = line.trim();
@@ -166,6 +167,7 @@ async function computeJourney(
     if (!o || typeof o !== "object") continue;
     if (typeof o.timestamp !== "number" || o.timestamp < cutoff) continue;
     if (typeof o.project !== "string" || !o.project) continue;
+    if (matchesExclude(o.project, excludes)) continue; // lexical: the project path is never opened
     const { id, name } = normalizeProject(o.project);
     entries.push({ ...o, display: typeof o.display === "string" ? o.display : "", id, name });
   }

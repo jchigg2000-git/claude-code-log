@@ -1,12 +1,8 @@
 {
-  "_comment": "Optional operator override for model pricing used to estimate spend. Copy this file to pricing.json (repo root, gitignored) and edit — or point CLAUDE_CODE_LOG_PRICING at a file anywhere. Every field is optional: a file with only `opus` under `rates` overrides just that family, leaving the others on the built-in table. Rate arrays are USD per 1M tokens, in order [input, output, cacheWrite, cacheRead]. Families: fable (Fable/Mythos 5), fable-5-2 (Fable 5.2), opus (Opus 4.5+ and Opus 5), opus-legacy (Opus 4.0/4.1, Claude 3 Opus), sonnet, haiku. See server/pricing.ts.",
-  "effective": "2026-11-16",
+  "_comment": "Optional operator override for model pricing used to estimate spend. Copy this file to pricing.json (repo root, gitignored) and edit — or point CLAUDE_CODE_LOG_PRICING at a file anywhere. Without an override, every message is priced at its own model's built-in rate (server/pricing.ts MODEL_PRICING). Keys under `rates` are either a model-id prefix such as \"claude-opus-5-5\", which replaces the built-in rate for that model, or a family (fable, opus, opus-legacy, sonnet, haiku), which applies ONLY to model ids that have no per-model rate — a family key never re-prices a listed model. Rate arrays are USD per 1M tokens, in order [input, output, cacheWrite (5-minute), cacheRead]; 1-hour cache writes are priced at 2x input. This example restates two built-in rates.",
+  "effective": "2026-11-03",
   "rates": {
-    "fable": [10, 50, 12.5, 1],
-    "fable-5-2": [8, 40, 10, 0.2],
-    "opus": [5, 25, 6.25, 0.5],
-    "opus-legacy": [15, 75, 18.75, 1.5],
-    "sonnet": [3, 15, 3.75, 0.3],
-    "haiku": [1, 5, 1.25, 0.1]
+    "claude-opus-5-5": [4, 20, 5, 0.2],
+    "opus-legacy": [15, 75, 18.75, 1.5]
   }
 }
