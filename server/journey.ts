@@ -1,8 +1,7 @@
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { ttlMemo } from "./memo.ts";
 import { allowedRoots, safeResolve } from "./paths.ts";
-import { excludePatterns, isExcluded, matchesExclude } from "./exclude.ts";
+import { excludePatterns, matchesExclude, readFileChecked } from "./exclude.ts";
 
 /**
  * Reconstruct the project→project journey from `~/.claude/history.jsonl` — the
@@ -145,8 +144,7 @@ async function computeJourney(
   let historyFound = true;
   try {
     if (!historyAllowed) throw new Error("history.jsonl resolves outside the allowed roots");
-    if (await isExcluded(historyPath)) throw new Error("history.jsonl is excluded by CLAUDE_CODE_LOG_EXCLUDE");
-    raw = await readFile(historyPath, "utf8");
+    raw = await readFileChecked(historyPath, "utf8");
   } catch {
     // Not an error: plenty of machines have no history file. Report it as a
     // degraded state instead of throwing, and let the client say so plainly.

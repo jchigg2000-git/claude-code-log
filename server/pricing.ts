@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFileChecked } from "./exclude.ts";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -208,7 +208,7 @@ interface OverrideFile {
 async function readOverrideFile(file: string): Promise<OverrideFile | null> {
   let raw: string;
   try {
-    raw = await readFile(file, "utf8");
+    raw = await readFileChecked(file, "utf8");
   } catch {
     return null; // missing/unreadable — not an error, just "no override here"
   }

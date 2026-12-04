@@ -1,10 +1,10 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { repoKeysFor } from "./fsScan.ts";
 import { matchRepo, resolveProjectName } from "./projectNames.ts";
 import { loadPricing, ratesFor, type LoadedPricing, type PricingSource } from "./pricing.ts";
 import { ttlMemo } from "./memo.ts";
-import { excludePatterns, isExcluded, isExcludedDir } from "./exclude.ts";
+import { excludePatterns, isExcluded, isExcludedDir, readFileChecked, readdirChecked } from "./exclude.ts";
 
 /**
  * Corpus-wide metrics derived from the raw `.jsonl` transcripts: volume, pace,
@@ -509,7 +509,7 @@ async function computeMetrics(
   let scanned = true;
   const excludes = excludePatterns();
   try {
-    dirNames = (await readdir(logDir, { withFileTypes: true }))
+    dirNames = (await readdirChecked(logDir, { withFileTypes: true }))
       .filter((e) => e.isDirectory() && !isExcludedDir(e.name, excludes))
       .map((e) => e.name);
   } catch {
@@ -548,7 +548,7 @@ async function computeMetrics(
     if (await isExcluded(projDir, excludes)) continue;
     let files: string[];
     try {
-      files = (await readdir(projDir)).filter((f) => f.endsWith(".jsonl"));
+      files = (await readdirChecked(projDir)).filter((f) => f.endsWith(".jsonl"));
     } catch {
       continue;
     }
@@ -591,7 +591,7 @@ async function computeMetrics(
         if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
           agg = hit.agg; // unchanged file: stat only, no read, no parse
         } else {
-          agg = scanTranscript(await readFile(full, "utf8"), pricing);
+          agg = scanTranscript(await readFileChecked(full, "utf8"), pricing);
           fileAggCache.set(full, { mtimeMs: st.mtimeMs, size: st.size, agg });
         }
         seenFiles.add(full);

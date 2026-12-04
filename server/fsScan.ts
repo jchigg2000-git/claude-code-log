@@ -1,9 +1,9 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { countLinesAndPreview } from "./jsonl.ts";
 import { encodeProjectDir, decodeProjectDirApprox, safeResolveReal } from "./paths.ts";
 import { buildRepoKeys, matchRepo, type RepoKey } from "./projectNames.ts";
-import { excludePatterns, isExcluded, isExcludedDir } from "./exclude.ts";
+import { excludePatterns, isExcluded, isExcludedDir, readFileChecked, readdirChecked } from "./exclude.ts";
 
 export interface SessionMeta {
   id: string;
@@ -69,7 +69,7 @@ export function clearLineCountCache(): void {
 
 async function listDirs(dir: string): Promise<string[]> {
   try {
-    const entries = await readdir(dir, { withFileTypes: true });
+    const entries = await readdirChecked(dir, { withFileTypes: true });
     return entries.filter((e) => e.isDirectory()).map((e) => e.name);
   } catch {
     return [];
@@ -105,7 +105,7 @@ export async function scanLogProjects(
     if (await isExcluded(projDir, excludes)) continue;
     let files: string[];
     try {
-      files = (await readdir(projDir)).filter((f) => f.endsWith(".jsonl"));
+      files = (await readdirChecked(projDir)).filter((f) => f.endsWith(".jsonl"));
     } catch {
       continue;
     }
@@ -132,7 +132,7 @@ export async function scanLogProjects(
           preview = cached.preview;
         } else {
           try {
-            const scanned = countLinesAndPreview(await readFile(full, "utf8"));
+            const scanned = countLinesAndPreview(await readFileChecked(full, "utf8"));
             count = scanned.count;
             preview = scanned.preview;
             lineCountCache.set(full, { mtimeMs: st.mtimeMs, size: st.size, count, preview });
@@ -265,7 +265,7 @@ async function readSpec(
     const contained = await safeResolveReal(base, file);
     if (!contained) return null;
     if (await isExcluded(contained)) return null; // e.g. a CLAUDE.md symlinked into an excluded repo
-    const content = await readFile(contained, "utf8");
+    const content = await readFileChecked(contained, "utf8");
     return { name, kind, content };
   } catch {
     return null;

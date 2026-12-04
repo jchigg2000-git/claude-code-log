@@ -180,6 +180,19 @@ test("regression: CLAUDE_CODE_LOG_EXCLUDE can't be bypassed by case, symlinks, l
   await symlink(hide, path.join(logDir, "-Users-me-Projects-alias"));
   await symlink(hide, path.join(root, "innocent"));
   await symlink(path.join(repoRoot, "secretproj"), path.join(repoRoot, "alias-repo"));
+  // A real subagent transcript in the kept project whose .meta.json is a
+  // symlink into the excluded one; broken symlinks (file and dir) into it; and
+  // an excluded project whose folder name is stored decomposed (NFD).
+  const sub = path.join(keep, "sid9", "subagents");
+  await mkdir(sub, { recursive: true });
+  await writeFile(path.join(sub, "agent-z.jsonl"), transcript("sub"));
+  await writeFile(path.join(hide, "agent.meta.json"), JSON.stringify({ agentType: "LeakedAgentType" }));
+  await symlink(path.join(hide, "agent.meta.json"), path.join(sub, "agent-z.meta.json"));
+  await symlink(path.join(hide, "missing.jsonl"), path.join(keep, "broken.jsonl"));
+  await symlink(path.join(hide, "gone"), path.join(logDir, "-Users-me-Projects-ghost"));
+  const nfd = path.join(logDir, "-Users-me-Projects-cafe\u0301-notes");
+  await mkdir(nfd, { recursive: true });
+  await writeFile(path.join(nfd, "s4.jsonl"), transcript("nfd"));
   const now = Date.now();
   await writeFile(
     path.join(root, "history.jsonl"),
@@ -192,7 +205,7 @@ test("regression: CLAUDE_CODE_LOG_EXCLUDE can't be bypassed by case, symlinks, l
   const prevRoots = process.env.CLAUDE_CODE_LOG_ROOTS;
   const prevExcl = process.env.CLAUDE_CODE_LOG_EXCLUDE;
   process.env.CLAUDE_CODE_LOG_ROOTS = root;
-  process.env.CLAUDE_CODE_LOG_EXCLUDE = "SecretProj"; // pattern case must not matter either
+  process.env.CLAUDE_CODE_LOG_EXCLUDE = "SecretProj, Caf\u00e9"; // case and Unicode form must not matter
   const call = async (url: string) => {
     const r = res();
     await handleApi(req(url, "127.0.0.1:5189"), r.res);
@@ -222,6 +235,9 @@ test("regression: CLAUDE_CODE_LOG_EXCLUDE can't be bypassed by case, symlinks, l
     ["spend, logDir via a symlink", () => q("/api/spend", { logDir: path.join(root, "innocent") })],
     ["repo, direct", () => q("/api/repo", { logDir, repoRoot, path: path.join(repoRoot, "secretproj") })],
     ["repo, upper-case", () => q("/api/repo", { logDir, repoRoot, path: path.join(repoRoot, "SECRETPROJ") })],
+    ["session, broken file symlink", () => q("/api/session", { logDir, file: path.join(keep, "broken.jsonl") })],
+    ["session, broken directory symlink", () => q("/api/session", { logDir, file: path.join(logDir, "-Users-me-Projects-ghost", "s.jsonl") })],
+    ["session, NFD folder vs NFC term", () => q("/api/session", { logDir, file: path.join(nfd, "s4.jsonl") })],
     ["repo, symlink", () => q("/api/repo", { logDir, repoRoot, path: path.join(repoRoot, "alias-repo") })],
   ];
   try {
@@ -233,9 +249,12 @@ test("regression: CLAUDE_CODE_LOG_EXCLUDE can't be bypassed by case, symlinks, l
     // Scans over the healthy logDir see the kept project only — never the
     // file symlink, the directory symlink or the history entry.
     const scans: [string, Record<string, string>, (b: Record<string, unknown>) => void][] = [
-      ["/api/overview", { repoRoot }, (b) => assert.ok(!/secretproj|alias/i.test(JSON.stringify(b)))],
+      ["/api/overview", { repoRoot }, (b) => assert.ok(!/secretproj|alias|ghost|caf/i.test(JSON.stringify(b)))],
       ["/api/metrics", {}, (b) => assert.equal((b.totals as { sessions: number }).sessions, 1)],
-      ["/api/spend", {}, (b) => assert.equal((b.totals as { messages: number }).messages, 1)],
+      ["/api/spend", {}, (b) => {
+        assert.equal((b.totals as { messages: number }).messages, 2, "s1 + the real subagent transcript");
+        assert.ok(!/LeakedAgentType|nfd|hidden/.test(JSON.stringify(b)), "no excluded meta or transcript");
+      }],
       ["/api/search", { q: "zebra" }, (b) => assert.equal(b.sessionsSearched, 1)],
       ["/api/words", {}, (b) => assert.ok(!/secretproj|hidden/i.test(JSON.stringify(b)))],
       ["/api/journey", { fresh: "1" }, (b) => assert.deepEqual((b.nodes as { name: string }[]).map((n) => n.name), ["demo"])],

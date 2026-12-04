@@ -1,10 +1,10 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { repoKeysFor } from "./fsScan.ts";
 import { matchRepo, resolveProjectName } from "./projectNames.ts";
 import { family, loadPricing, ratesFor, type ModelFamily, type ModelRates, type PricingSource } from "./pricing.ts";
 import { ttlMemo } from "./memo.ts";
-import { excludePatterns, isExcluded, isExcludedDir } from "./exclude.ts";
+import { excludePatterns, isExcluded, isExcludedDir, readFileChecked, readdirChecked } from "./exclude.ts";
 
 /**
  * Fleet spend: where the money actually goes once subagents are counted.
@@ -289,11 +289,15 @@ function laneFor(rel: string): SpendLane {
 async function agentTypeFor(jsonl: string, lane: SpendLane): Promise<string> {
   const fallback = lane === "workflow" ? "workflow agent" : lane === "subagent" ? "unknown" : "nested";
   const meta = jsonl.replace(/\.jsonl$/, ".meta.json");
+  // Checked on its own path: the meta file can be a symlink even when the
+  // transcript beside it isn't. Checked before the stat, so a memoized type
+  // from before the link was repointed is never served.
+  if (await isExcluded(meta)) return fallback;
   try {
     const st = await stat(meta);
     const hit = metaCache.get(meta);
     if (hit && hit.mtimeMs === st.mtimeMs) return hit.type;
-    const parsed = JSON.parse(await readFile(meta, "utf8")) as { agentType?: unknown };
+    const parsed = JSON.parse(await readFileChecked(meta, "utf8")) as { agentType?: unknown };
     const type = typeof parsed.agentType === "string" && parsed.agentType ? parsed.agentType : fallback;
     metaCache.set(meta, { mtimeMs: st.mtimeMs, type });
     return type;
@@ -307,7 +311,7 @@ async function walkNested(dir: string, rel: string, depth: number, out: { full: 
   if (depth > MAX_DEPTH) return;
   let ents;
   try {
-    ents = await readdir(dir, { withFileTypes: true });
+    ents = await readdirChecked(dir, { withFileTypes: true });
   } catch {
     return;
   }
@@ -352,7 +356,7 @@ async function computeSpend(
   let dirNames: string[];
   let scanned = true;
   try {
-    dirNames = (await readdir(logDir, { withFileTypes: true }))
+    dirNames = (await readdirChecked(logDir, { withFileTypes: true }))
       .filter((e) => e.isDirectory())
       .map((e) => e.name)
       .sort();
@@ -397,7 +401,7 @@ async function computeSpend(
     }
     let ents;
     try {
-      ents = await readdir(projDir, { withFileTypes: true });
+      ents = await readdirChecked(projDir, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -443,7 +447,7 @@ async function computeSpend(
         if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
           spend = hit.spend;
         } else {
-          spend = scanSpendBuffer(await readFile(ref.full));
+          spend = scanSpendBuffer(await readFileChecked(ref.full));
           fileCache.set(ref.full, { mtimeMs: st.mtimeMs, size: st.size, spend });
         }
         seenFiles.add(ref.full);
