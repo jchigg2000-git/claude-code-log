@@ -6,6 +6,7 @@ import path from "node:path";
 
 import { buildSpend, clearSpendCache, excludePatterns } from "../server/spend.ts";
 import { DEFAULT_PRICING, ratesFor } from "../server/pricing.ts";
+import { buildMetrics } from "../server/metrics.ts";
 
 const line = (o: unknown) => JSON.stringify(o);
 
@@ -98,6 +99,34 @@ test("a usage block with no cache_creation split prices its writes at the 1-hour
   ]);
   const s = await buildSpend(logDir);
   assert.equal(s.totals.cost, 10); // 1M × (2 × $5 input)
+});
+
+test("regression: cache writes a split doesn't account for are priced as 1-hour, never dropped", async () => {
+  clearSpendCache();
+  const logDir = await mkdtemp(path.join(os.tmpdir(), "ccl-spend-"));
+  await write(path.join(logDir, PROJ, `${SID}.jsonl`), [
+    // Empty split: all 1M unaccounted.
+    asst("m1", "claude-opus-5", { cache_creation_input_tokens: 1_000_000, cache_creation: {} }),
+    // Short split: 1M at 5 minutes, the other 1M unaccounted.
+    asst("m2", "claude-opus-5", {
+      cache_creation_input_tokens: 2_000_000,
+      cache_creation: { ephemeral_5m_input_tokens: 1_000_000 },
+    }),
+    // Split larger than the total: the split wins, nothing added.
+    asst("m3", "claude-opus-5", {
+      cache_creation_input_tokens: 0,
+      cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 1_000_000 },
+    }),
+  ]);
+  const s = await buildSpend(logDir);
+  assert.equal(s.totals.tokens.cacheWrite5m, 1_000_000);
+  assert.equal(s.totals.tokens.cacheWrite1h, 3_000_000);
+  // 1M 5m × $6.25 + 3M 1h × $10 (Opus 5: $5 input)
+  assert.equal(s.totals.cost, 36.25);
+
+  const m = await buildMetrics(logDir);
+  assert.equal(m.totals.tokCacheWrite, 4_000_000, "Data Viz counts the same writes");
+  assert.equal(m.totals.cost, 36.25);
 });
 
 test("regression: one charge per message.id, each bucket at the model's own rate (Opus 5.5, not the opus family)", async () => {

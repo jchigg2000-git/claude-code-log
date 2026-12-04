@@ -59,8 +59,9 @@ export function messageId(o: Record<string, unknown>): string {
  * The usage row for one parsed transcript line, or null when the line is not
  * an assistant message carrying a `usage` block.
  *
- * Keyed by {@link messageId}. Cache writes are split by TTL; a usage block
- * with no `cache_creation` split is counted as 1-hour (Claude Code's default
+ * Keyed by {@link messageId}. Cache writes are split by TTL; any part of
+ * `cache_creation_input_tokens` the `cache_creation` split doesn't account
+ * for (including no split at all) is counted as 1-hour (Claude Code's default
  * TTL).
  */
 export function usageRow(o: Record<string, unknown>): UsageRow | null {
@@ -75,6 +76,11 @@ export function usageRow(o: Record<string, unknown>): UsageRow | null {
     ? (usage.cache_creation as Record<string, unknown>)
     : null;
   const cw = num(usage.cache_creation_input_tokens);
+  const cw5 = split ? num(split.ephemeral_5m_input_tokens) : 0;
+  const cw1Split = split ? num(split.ephemeral_1h_input_tokens) : 0;
+  // Whatever the split doesn't account for (no split, an empty `{}`, or a
+  // split short of the total) is counted as 1-hour, never dropped.
+  const cw1 = cw1Split + Math.max(0, cw - cw5 - cw1Split);
   return {
     id,
     day: ts.length >= 10 ? intern(ts.slice(0, 10)) : "",
@@ -83,8 +89,8 @@ export function usageRow(o: Record<string, unknown>): UsageRow | null {
     input: num(usage.input_tokens),
     output: num(usage.output_tokens),
     cacheRead: num(usage.cache_read_input_tokens),
-    cacheWrite5m: split ? num(split.ephemeral_5m_input_tokens) : 0,
-    cacheWrite1h: split ? num(split.ephemeral_1h_input_tokens) : cw,
+    cacheWrite5m: cw5,
+    cacheWrite1h: cw1,
   };
 }
 

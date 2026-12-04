@@ -36,7 +36,8 @@ import { excludePatterns, isExcluded, isExcludedDir, readFileChecked, readdirChe
  *      Opus 5; Haiku 5.5 is not Haiku 4.5), and cache reads and cache writes
  *      are priced separately at their own rates, never the input rate. Cache
  *      writes are split by TTL: 5-minute writes at 1.25× input, 1-hour writes
- *      at 2× input. A usage block with no `cache_creation` split is priced as
+ *      at 2× input. Cache-write tokens the `cache_creation` split doesn't
+ *      account for (no split, or one short of the total) are priced as
  *      1-hour (Claude Code's default TTL).
  *   3. It is an ESTIMATE at list prices (server/pricing.ts), not an invoice.
  *

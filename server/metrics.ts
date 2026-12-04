@@ -306,7 +306,8 @@ interface FileAgg {
  * transcriptCache.ts documents; fsScan.ts's lineCountCache leans on it the
  * same way). With it, a rebuild after the 5-minute TTL is stat-only for
  * unchanged files; only new/changed transcripts are read and parsed. Entries
- * are a few KB of numbers and small maps, and every scan prunes entries under
+ * hold counters plus one small row or id per message, prompt and tool call
+ * (needed for the corpus-wide dedupe), and every scan prunes entries under
  * its logDir for files that disappeared, so deletions don't leak. Memoized
  * FileAggs are shared across rebuilds: the merge below must never mutate one.
  */
