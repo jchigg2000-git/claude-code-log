@@ -1120,3 +1120,23 @@ a.vz-mission:hover { text-decoration: none; border-color: var(--accent); }
 .wm-quote mark { background: var(--accent-soft); color: var(--accent); border-radius: 3px; padding: 0 2px; }
 .wm-between { color: var(--muted); font-size: 0.78rem; margin: 4px 0 4px 13px; }
 .wm-foot { margin-top: 8px; font-size: 0.8rem; }
+
+/* ── Fleet Spend ──────────────────────────────────────────────── */
+.lane-main { background: var(--accent); }
+.lane-subagent { background: var(--user); }
+.lane-workflow { background: var(--tool); }
+.lane-nested { background: var(--bar-muted); }
+.sp-table-wrap { overflow-x: auto; }
+.sp-table { border-collapse: collapse; width: 100%; font-size: 0.86rem; }
+.sp-table th, .sp-table td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+.sp-table thead th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.sp-table th:first-child { text-align: left; }
+.sp-table td { font-family: ui-monospace, monospace; }
+.sp-table td.sp-total { color: var(--accent); }
+.sp-days { display: flex; align-items: flex-end; gap: 2px; height: 150px; padding: 4px 0; border-bottom: 1px solid var(--border); }
+.sp-day { flex: 1 1 0; min-width: 2px; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; }
+.sp-seg { width: 100%; }
+.sp-seg:first-child { border-radius: 2px 2px 0 0; }
+.sp-range { color: var(--muted); font-size: 0.76rem; font-family: ui-monospace, monospace; margin: 6px 0 0; }
+.sp-notes { color: var(--muted); font-size: 0.84rem; margin: 10px 0 0; padding-left: 18px; max-width: 760px; }
+.sp-notes li { margin: 4px 0; }

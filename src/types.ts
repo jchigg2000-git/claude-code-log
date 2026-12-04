@@ -20,6 +20,16 @@ export type {
 export type { Journey, JourneyNode, JourneyEdge, JourneyVisit } from "../server/journey.ts";
 export type { WordCategory, WordConfidence, WordEntry, WordsResults } from "../server/words.ts";
 export type { PricingSource } from "../server/pricing.ts";
+export type {
+  SpendLane,
+  SpendTier,
+  SpendResult,
+  LaneSpend,
+  TierSpend,
+  AgentTypeSpend,
+  ProjectSpend,
+  DaySpend,
+} from "../server/spend.ts";
 
 import type { Overview } from "../server/fsScan.ts";
 import type { TranscriptRead } from "../server/jsonl.ts";

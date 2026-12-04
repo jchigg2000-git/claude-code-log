@@ -1,4 +1,4 @@
-import type { AppConfig, Journey, Metrics, Overview, RepoDetail, SearchResults, Session, WordsResults } from "./types.ts";
+import type { AppConfig, Journey, Metrics, Overview, RepoDetail, SearchResults, Session, SpendResult, WordsResults } from "./types.ts";
 
 async function getJSON<T>(url: string): Promise<T> {
   const res = await fetch(url);
@@ -153,3 +153,13 @@ const words = cachedEndpoint<[AppConfig], WordsResults>(
 );
 export const fetchWords = words.fetch;
 export const invalidateWords = words.invalidate;
+
+// `days` is part of the key (a different window is a different scan result);
+// 0 means the whole corpus and is sent as no param at all.
+const spend = cachedEndpoint<[AppConfig, number], SpendResult>(
+  (cfg: AppConfig, days: number) => `${cfg.logDir}::${cfg.repoRoot}::${days}`,
+  (cfg, days) =>
+    `/api/spend?${q(days > 0 ? { logDir: cfg.logDir, repoRoot: cfg.repoRoot, days: String(days) } : { logDir: cfg.logDir, repoRoot: cfg.repoRoot })}`,
+);
+export const fetchSpend = spend.fetch;
+export const invalidateSpend = spend.invalidate;
