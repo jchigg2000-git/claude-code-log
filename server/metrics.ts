@@ -3,7 +3,7 @@ import path from "node:path";
 import { repoKeysFor } from "./fsScan.ts";
 import { matchRepo, resolveProjectName } from "./projectNames.ts";
 import { loadPricing, ratesFor, type PricingSource } from "./pricing.ts";
-import { mergeUsage, priceUsage, usageRow, type UsageRow } from "./usage.ts";
+import { mergeUsage, messageId, priceUsage, usageRow, type UsageRow } from "./usage.ts";
 import { ttlMemo } from "./memo.ts";
 import { excludePatterns, isExcluded, isExcludedDir, readFileChecked, readdirChecked } from "./exclude.ts";
 
@@ -269,8 +269,18 @@ export function clearMetricsCache(): void {
  */
 interface FileAgg {
   lines: number;
-  userPrompts: number;
-  assistant: number;
+  /**
+   * Activity, keyed so the rollup can count each item once corpus-wide: a
+   * resumed session replays earlier turns into a new file, and Claude Code
+   * writes one assistant message as several streamed lines.
+   *   - `prompts`: [line uuid, chars] per real human prompt (first copy in file)
+   *   - `assistantIds`: one {@link messageId} per assistant message
+   *   - `toolUses`: [tool_use block id, tool name] per call
+   * Items with no id get a unique key and are always counted.
+   */
+  prompts: [string, number][];
+  assistantIds: string[];
+  toolUses: [string, string][];
   /**
    * This file's assistant messages, one row per message id (streamed copies
    * already folded). Tokens and cost are NOT summed per file: a resumed
@@ -281,12 +291,9 @@ interface FileAgg {
   usage: UsageRow[];
   first: string | null;
   last: string | null;
-  promptChars: number;
   maxPrompt: number;
-  toolCalls: number;
   workingSec: number;
   dayEvents: Map<string, number>;
-  toolCounts: Map<string, number>;
   /** Main-thread work turns; turns never span files (one file = one session). */
   missions: { seconds: number; opening: string }[];
   agentUses: Map<string, { ts: string | null; type: string; desc: string }>;
@@ -310,26 +317,31 @@ export function clearMetricsFileCache(): void {
   fileAggCache.clear();
 }
 
+let anonSeq = 0;
+/** A key for an item with no id of its own: unique process-wide, so never deduped. */
+const anonKey = (): string => `anon:${++anonSeq}`;
+
 /** Scan one transcript's raw text into its {@link FileAgg} contribution. */
 function scanTranscript(raw: string): FileAgg {
   const agg: FileAgg = {
     lines: 0,
-    userPrompts: 0,
-    assistant: 0,
+    prompts: [],
+    assistantIds: [],
+    toolUses: [],
     usage: [],
     first: null,
     last: null,
-    promptChars: 0,
     maxPrompt: 0,
-    toolCalls: 0,
     workingSec: 0,
     dayEvents: new Map(),
-    toolCounts: new Map(),
     missions: [],
     agentUses: new Map(),
     agentResults: new Map(),
   };
   const usageById = new Map<string, UsageRow>();
+  const promptSeen = new Set<string>();
+  const asstSeen = new Set<string>();
+  const toolSeen = new Set<string>();
   // Every tool_result in this file, first occurrence wins; filtered to this
   // file's own dispatches at the end (see the pairing invariant on FileAgg).
   const results = new Map<string, string | null>();
@@ -423,14 +435,21 @@ function scanTranscript(raw: string): FileAgg {
     if (prompt && msg) {
       const txt = prompt.isHuman ? prompt.parts.join("") : "";
       if (txt.trim()) {
-        agg.userPrompts++;
-        agg.promptChars += txt.length;
+        const key = typeof o.uuid === "string" && o.uuid ? o.uuid : anonKey();
+        if (!promptSeen.has(key)) {
+          promptSeen.add(key);
+          agg.prompts.push([key, txt.length]);
+        }
         if (txt.length > agg.maxPrompt) agg.maxPrompt = txt.length;
       }
     }
 
     if (type === "assistant" && msg) {
-      agg.assistant++;
+      const mid = messageId(o);
+      if (!asstSeen.has(mid)) {
+        asstSeen.add(mid);
+        agg.assistantIds.push(mid);
+      }
       // Usage: one row per message id, streamed copies folded by largest
       // value per bucket; priced corpus-wide in computeMetrics.
       const row = usageRow(o);
@@ -444,9 +463,13 @@ function scanTranscript(raw: string): FileAgg {
       if (Array.isArray(msg.content)) {
         for (const b of msg.content) {
           if (b && typeof b === "object" && (b as { type?: string }).type === "tool_use") {
-            const nm = (b as { name?: string }).name ?? "tool";
-            agg.toolCounts.set(nm, (agg.toolCounts.get(nm) ?? 0) + 1);
-            agg.toolCalls++;
+            const blk = b as { name?: string; id?: unknown };
+            const nm = blk.name ?? "tool";
+            const key = typeof blk.id === "string" && blk.id ? blk.id : anonKey();
+            if (!toolSeen.has(key)) {
+              toolSeen.add(key);
+              agg.toolUses.push([key, nm]);
+            }
           }
         }
       }
@@ -511,6 +534,9 @@ async function computeMetrics(
   // each bucket), charged to the project whose file carried it first — the
   // same rule /api/spend applies.
   const bestUsage = new Map<string, { row: UsageRow; owner: Acc }>();
+  const seenPrompts = new Set<string>();
+  const seenAssistant = new Set<string>();
+  const seenTools = new Set<string>();
   let scaffoldCount = 0;
   let firstTs: string | null = null;
   let lastTs: string | null = null;
@@ -594,8 +620,25 @@ async function computeMetrics(
       // inline scan (files in readdir order), so results stay deterministic.
       // `agg` may be a shared memo entry: read-only here, never mutated.
       a.lines += agg.lines;
-      a.userPrompts += agg.userPrompts;
-      a.assistant += agg.assistant;
+      // Activity counted once corpus-wide, to the project whose file carried
+      // it first (resumed sessions replay earlier turns into a new file).
+      for (const [key, chars] of agg.prompts) {
+        if (seenPrompts.has(key)) continue;
+        seenPrompts.add(key);
+        a.userPrompts++;
+        promptChars += chars;
+      }
+      for (const id of agg.assistantIds) {
+        if (seenAssistant.has(id)) continue;
+        seenAssistant.add(id);
+        a.assistant++;
+      }
+      for (const [key, nm] of agg.toolUses) {
+        if (seenTools.has(key)) continue;
+        seenTools.add(key);
+        toolCounts.set(nm, (toolCounts.get(nm) ?? 0) + 1);
+        totalToolCalls++;
+      }
       for (const u of agg.usage) {
         const prev = bestUsage.get(u.id);
         if (prev) mergeUsage(prev.row, u);
@@ -609,12 +652,9 @@ async function computeMetrics(
         if (!a.last || agg.last > a.last) a.last = agg.last;
         if (!lastTs || agg.last > lastTs) lastTs = agg.last;
       }
-      promptChars += agg.promptChars;
       if (agg.maxPrompt > maxPrompt) maxPrompt = agg.maxPrompt;
-      totalToolCalls += agg.toolCalls;
       workingSec += agg.workingSec;
       for (const [day, n] of agg.dayEvents) dayEvents.set(day, (dayEvents.get(day) ?? 0) + n);
-      for (const [nm, n] of agg.toolCounts) toolCounts.set(nm, (toolCounts.get(nm) ?? 0) + n);
       for (const m of agg.missions) allMissions.push({ seconds: m.seconds, opening: m.opening, project: a.name, file: full });
       for (const [id, use] of agg.agentUses) agentUses.set(id, use);
       for (const [id, ts] of agg.agentResults) if (!agentResults.has(id)) agentResults.set(id, ts);

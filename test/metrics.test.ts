@@ -94,34 +94,31 @@ test("Data Viz counts each message once and prices it like /api/spend", async ()
   assert.equal(m.totals.cost, s.totals.cost, "Data Viz and Spend agree on a main-thread-only corpus");
 });
 
-test("Fable 5.2 prices at its own $8/$40 rate, not the fable family's", async () => {
+test("prompts, model turns and tool calls count once despite streaming and resumed replays", async () => {
+  const prompt = (uuid: string, text: string, ts: string) =>
+    line({ type: "user", uuid, timestamp: ts, message: { role: "user", content: text } });
+  // One assistant message streamed as two lines: a text block, then a tool_use block.
+  const streamed = (id: string, toolId: string, ts: string) => [
+    line({ type: "assistant", uuid: `${id}-a`, timestamp: ts, message: { id, role: "assistant", model: "claude-opus-5", content: [{ type: "text", text: "on it" }] } }),
+    line({ type: "assistant", uuid: `${id}-b`, timestamp: ts, message: { id, role: "assistant", model: "claude-opus-5", content: [{ type: "tool_use", id: toolId, name: "Bash", input: {} }] } }),
+  ];
+  const first = [prompt("u1", "fix the build", "2026-07-01T10:00:00.000Z"), ...streamed("msg_1", "tu_1", "2026-07-01T10:00:05.000Z")];
   const logDir = await corpus({
     [PROJ]: {
-      "s1.jsonl": [
-        line({
-          type: "assistant",
-          timestamp: "2026-11-16T10:00:00.000Z",
-          message: {
-            role: "assistant",
-            id: "msg_fable52",
-            model: "claude-fable-5-2",
-            usage: {
-              input_tokens: 1_000_000,
-              output_tokens: 100_000,
-              cache_creation_input_tokens: 200_000,
-              cache_creation: { ephemeral_5m_input_tokens: 100_000, ephemeral_1h_input_tokens: 100_000 },
-              cache_read_input_tokens: 10_000_000,
-            },
-            content: [{ type: "text", text: "x" }],
-          },
-        }),
-      ],
+      "a.jsonl": first,
+      // Resumed: the earlier turn replayed verbatim, then one new turn.
+      "b.jsonl": [...first, prompt("u2", "now ship it", "2026-07-02T10:00:00.000Z"), ...streamed("msg_2", "tu_2", "2026-07-02T10:00:05.000Z")],
     },
   });
 
   const m = await buildMetrics(logDir);
-  // 1M*8 + 100k*40 + 100k*10 (5-minute) + 100k*16 (1-hour) + 10M*0.2, all per 1M tokens.
-  assert.equal(m.totals.cost, 16.6);
+  assert.equal(m.totals.userPrompts, 2);
+  assert.equal(m.totals.promptChars, "fix the build".length + "now ship it".length);
+  assert.equal(m.totals.assistant, 2);
+  assert.equal(m.totals.toolCalls, 2);
+  assert.deepEqual(m.tools, [{ name: "Bash", count: 2 }]);
+  assert.equal(m.topByCost[0].userPrompts, 2);
+  assert.equal(m.topByCost[0].assistant, 2);
 });
 
 test("an unrecognized model contributes tokens but no cost", async () => {
@@ -480,4 +477,34 @@ test("a corpus hosted under the system temp dir still counts", () => {
   // node:test builds its fixtures here; excluding it would zero out the suite.
   assert.equal(isScaffold("-var-folders-8q-kzwzt-T-ccl-metrics-abc123"), false);
   assert.equal(isScaffold("-tmp-demo-operator-projects"), false);
+});
+
+test("Fable 5.2 prices at its own $8/$40 rate, not the fable family's", async () => {
+  const logDir = await corpus({
+    [PROJ]: {
+      "s1.jsonl": [
+        line({
+          type: "assistant",
+          timestamp: "2026-11-16T10:00:00.000Z",
+          message: {
+            role: "assistant",
+            id: "msg_fable52",
+            model: "claude-fable-5-2",
+            usage: {
+              input_tokens: 1_000_000,
+              output_tokens: 100_000,
+              cache_creation_input_tokens: 200_000,
+              cache_creation: { ephemeral_5m_input_tokens: 100_000, ephemeral_1h_input_tokens: 100_000 },
+              cache_read_input_tokens: 10_000_000,
+            },
+            content: [{ type: "text", text: "x" }],
+          },
+        }),
+      ],
+    },
+  });
+
+  const m = await buildMetrics(logDir);
+  // 1M*8 + 100k*40 + 100k*10 (5-minute) + 100k*16 (1-hour) + 10M*0.2, all per 1M tokens.
+  assert.equal(m.totals.cost, 16.6);
 });

@@ -39,28 +39,36 @@ const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v)
 let noIdSeq = 0;
 
 /**
+ * The id one assistant message's lines share: `message.id`; without one, the
+ * API `requestId` (every streamed line of one response carries it; a per-line
+ * uuid would split them); then the line's uuid; with no id at all, a
+ * corpus-unique id that never merges with anything.
+ */
+export function messageId(o: Record<string, unknown>): string {
+  const msg = o.message && typeof o.message === "object" ? (o.message as Record<string, unknown>) : null;
+  return typeof msg?.id === "string" && msg.id
+    ? msg.id
+    : typeof o.requestId === "string" && o.requestId
+      ? `req:${o.requestId}`
+      : typeof o.uuid === "string" && o.uuid
+        ? o.uuid
+        : `noid:${++noIdSeq}`;
+}
+
+/**
  * The usage row for one parsed transcript line, or null when the line is not
  * an assistant message carrying a `usage` block.
  *
- * Id: `message.id`; without one, the API `requestId`, which every streamed
- * line of one response shares (a per-line uuid would charge each block);
- * then the line's uuid; with no id at all, a corpus-unique id that never
- * merges. Cache writes are split by TTL; a usage block with no
- * `cache_creation` split is counted as 1-hour (Claude Code's default TTL).
+ * Keyed by {@link messageId}. Cache writes are split by TTL; a usage block
+ * with no `cache_creation` split is counted as 1-hour (Claude Code's default
+ * TTL).
  */
 export function usageRow(o: Record<string, unknown>): UsageRow | null {
   if (o.type !== "assistant") return null;
   const msg = o.message && typeof o.message === "object" ? (o.message as Record<string, unknown>) : null;
   const usage = msg?.usage && typeof msg.usage === "object" ? (msg.usage as Record<string, unknown>) : null;
   if (!msg || !usage) return null;
-  const id =
-    typeof msg.id === "string" && msg.id
-      ? msg.id
-      : typeof o.requestId === "string" && o.requestId
-        ? `req:${o.requestId}`
-        : typeof o.uuid === "string" && o.uuid
-          ? o.uuid
-          : `noid:${++noIdSeq}`;
+  const id = messageId(o);
   const model = typeof msg.model === "string" ? msg.model : "";
   const ts = typeof o.timestamp === "string" ? o.timestamp : "";
   const split = usage.cache_creation && typeof usage.cache_creation === "object"
