@@ -4,6 +4,7 @@ import { repoKeysFor } from "./fsScan.ts";
 import { matchRepo, resolveProjectName } from "./projectNames.ts";
 import { family, loadPricing, ratesFor, type LoadedPricing, type ModelFamily, type PricingSource } from "./pricing.ts";
 import { ttlMemo } from "./memo.ts";
+import { excludePatterns, isExcludedDir } from "./exclude.ts";
 
 /**
  * Fleet spend: where the money actually goes once subagents are counted.
@@ -249,13 +250,8 @@ export function clearSpendFileCache(): void {
   metaCache.clear();
 }
 
-/** Substrings from `CLAUDE_CODE_LOG_EXCLUDE`; a project dir containing any is never opened. */
-export function excludePatterns(env = process.env.CLAUDE_CODE_LOG_EXCLUDE): string[] {
-  return (env ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
+/** Substrings from `CLAUDE_CODE_LOG_EXCLUDE` (server/exclude.ts, shared by every route). */
+export { excludePatterns };
 
 /**
  * Corpus-wide spend, deduped and lane-attributed. `days` limits every figure
@@ -380,7 +376,7 @@ async function computeSpend(
   let last: string | null = null;
 
   for (const dirName of dirNames) {
-    if (excludes.some((x) => dirName.includes(x))) {
+    if (isExcludedDir(dirName, excludes)) {
       totals.excludedProjects++;
       continue;
     }

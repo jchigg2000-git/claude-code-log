@@ -4,6 +4,7 @@ import { repoKeysFor } from "./fsScan.ts";
 import { matchRepo, resolveProjectName } from "./projectNames.ts";
 import { loadPricing, ratesFor, type LoadedPricing, type PricingSource } from "./pricing.ts";
 import { ttlMemo } from "./memo.ts";
+import { excludePatterns, isExcludedDir } from "./exclude.ts";
 
 /**
  * Corpus-wide metrics derived from the raw `.jsonl` transcripts: volume, pace,
@@ -507,8 +508,9 @@ async function computeMetrics(
   let dirNames: string[];
   let scanned = true;
   try {
+    const excludes = excludePatterns();
     dirNames = (await readdir(logDir, { withFileTypes: true }))
-      .filter((e) => e.isDirectory())
+      .filter((e) => e.isDirectory() && !isExcludedDir(e.name, excludes))
       .map((e) => e.name);
   } catch {
     // A transient ENOENT/EACCES/FS race must not get cached as an empty result for the whole TTL.

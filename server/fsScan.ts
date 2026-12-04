@@ -3,6 +3,7 @@ import path from "node:path";
 import { countLinesAndPreview } from "./jsonl.ts";
 import { encodeProjectDir, decodeProjectDirApprox, safeResolveReal } from "./paths.ts";
 import { buildRepoKeys, matchRepo, type RepoKey } from "./projectNames.ts";
+import { excludePatterns, isExcludedDir, isExcludedPath } from "./exclude.ts";
 
 export interface SessionMeta {
   id: string;
@@ -95,8 +96,10 @@ export async function scanLogProjects(
 ): Promise<LogProject[]> {
   const dirNames = await listDirs(logDir);
   const projects: LogProject[] = [];
+  const excludes = excludePatterns();
 
   for (const dirName of dirNames) {
+    if (isExcludedDir(dirName, excludes)) continue; // CLAUDE_CODE_LOG_EXCLUDE: never opened
     if (dirFilter && !dirFilter(dirName)) continue;
     const projDir = path.join(logDir, dirName);
     let files: string[];
@@ -153,9 +156,11 @@ export async function crawlRepos(repoRoot: string): Promise<{ name: string; path
   const found = new Map<string, { name: string; path: string; hasGit: boolean }>();
 
   const level1 = await listDirs(repoRoot);
+  const excludes = excludePatterns();
   for (const name of level1) {
     if (name.startsWith(".") || SKIP_DIRS.has(name)) continue;
     const full = path.join(repoRoot, name);
+    if (isExcludedPath(full, excludes)) continue; // never stat'd or listed
     const hasGit = await exists(path.join(full, ".git"));
     found.set(full, { name, path: full, hasGit });
 
@@ -164,6 +169,7 @@ export async function crawlRepos(repoRoot: string): Promise<{ name: string; path
       for (const sub of await listDirs(full)) {
         if (sub.startsWith(".") || SKIP_DIRS.has(sub)) continue;
         const subFull = path.join(full, sub);
+        if (isExcludedPath(subFull, excludes)) continue;
         if (await exists(path.join(subFull, ".git"))) {
           found.set(subFull, { name: `${name}/${sub}`, path: subFull, hasGit: true });
         }

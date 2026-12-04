@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { ttlMemo } from "./memo.ts";
 import { allowedRoots, safeResolve } from "./paths.ts";
+import { excludePatterns, isExcludedPath } from "./exclude.ts";
 
 /**
  * Reconstruct the project→project journey from `~/.claude/history.jsonl` — the
@@ -153,6 +154,7 @@ async function computeJourney(
   }
 
   const cutoff = Date.now() - windowDays * 86_400_000;
+  const excludes = excludePatterns(); // CLAUDE_CODE_LOG_EXCLUDE: excluded projects never appear
   const entries: (HistEntry & { id: string; name: string })[] = [];
   for (const line of raw.split("\n")) {
     const s = line.trim();
@@ -166,6 +168,7 @@ async function computeJourney(
     if (!o || typeof o !== "object") continue;
     if (typeof o.timestamp !== "number" || o.timestamp < cutoff) continue;
     if (typeof o.project !== "string" || !o.project) continue;
+    if (isExcludedPath(o.project, excludes)) continue;
     const { id, name } = normalizeProject(o.project);
     entries.push({ ...o, display: typeof o.display === "string" ? o.display : "", id, name });
   }

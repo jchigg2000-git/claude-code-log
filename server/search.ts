@@ -6,6 +6,7 @@ import { repoKeysFor } from "./fsScan.ts";
 import { resolveProjectPath } from "./projectNames.ts";
 import { peekSearchable, putSearchable, type SearchableEvent } from "./transcriptCache.ts";
 import { ttlMemo } from "./memo.ts";
+import { excludePatterns, isExcludedDir } from "./exclude.ts";
 
 export interface SearchMatch {
   file: string;
@@ -67,8 +68,9 @@ export interface SearchSession {
 export async function enumerateSessions(logDir: string): Promise<SearchSession[]> {
   let dirNames: string[];
   try {
+    const excludes = excludePatterns(); // CLAUDE_CODE_LOG_EXCLUDE: never opened (Search and Words)
     dirNames = (await readdir(logDir, { withFileTypes: true }))
-      .filter((e) => e.isDirectory())
+      .filter((e) => e.isDirectory() && !isExcludedDir(e.name, excludes))
       .map((e) => e.name);
   } catch {
     return [];

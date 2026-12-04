@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -149,6 +149,68 @@ test("/api/session clamps limit like /api/journey's days: junk falls back to the
     const body = r.body() as SessionBody;
     assert.equal(body.events.length, 7, `limit=${limit} should fall back to the cap`);
     assert.equal(body.truncated, false);
+  }
+});
+
+test("regression: CLAUDE_CODE_LOG_EXCLUDE keeps a project out of every route, not just /api/spend", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "ccl-excl-"));
+  const logDir = path.join(root, "projects");
+  const repoRoot = path.join(root, "code");
+  const keep = path.join(logDir, "-Users-me-Projects-demo");
+  const hide = path.join(logDir, "-Users-me-Projects-secret-thing");
+  await mkdir(keep, { recursive: true });
+  await mkdir(hide, { recursive: true });
+  await mkdir(path.join(repoRoot, "secret-thing"), { recursive: true });
+  const transcript = (word: string) =>
+    [
+      JSON.stringify({ type: "user", timestamp: "2026-07-01T10:00:00.000Z", message: { role: "user", content: `find the ${word}` } }),
+      JSON.stringify({ type: "assistant", timestamp: "2026-07-01T10:00:05.000Z", message: { id: `m-${word}`, role: "assistant", model: "claude-opus-5", usage: { input_tokens: 10, output_tokens: 10 }, content: [{ type: "text", text: `zebra ${word}` }] } }),
+    ].join("\n");
+  await writeFile(path.join(keep, "s1.jsonl"), transcript("kept"));
+  const hidden = path.join(hide, "s2.jsonl");
+  await writeFile(hidden, transcript("hidden"));
+  const now = Date.now();
+  await writeFile(
+    path.join(root, "history.jsonl"),
+    [
+      JSON.stringify({ display: "work on the demo", timestamp: now - 1000, project: "/Users/me/Projects/demo", sessionId: "s1" }),
+      JSON.stringify({ display: "work on the secret", timestamp: now, project: "/Users/me/Projects/secret-thing", sessionId: "s2" }),
+    ].join("\n"),
+  );
+
+  const prevRoots = process.env.CLAUDE_CODE_LOG_ROOTS;
+  const prevExcl = process.env.CLAUDE_CODE_LOG_EXCLUDE;
+  process.env.CLAUDE_CODE_LOG_ROOTS = root;
+  process.env.CLAUDE_CODE_LOG_EXCLUDE = "secret";
+  const get = async (route: string, params: Record<string, string>) => {
+    const r = res();
+    await handleApi(req(`${route}?${new URLSearchParams({ logDir, ...params })}`, "127.0.0.1:5189"), r.res);
+    return { status: r.status(), body: r.body() as Record<string, unknown> };
+  };
+  try {
+    const overview = await get("/api/overview", { repoRoot });
+    const ov = JSON.stringify(overview.body);
+    assert.equal(overview.status, 200);
+    assert.ok(ov.includes("Projects-demo"), "the kept project is listed");
+    assert.ok(!ov.includes("secret"), "neither the excluded log dir nor the excluded repo is listed");
+
+    const metrics = (await get("/api/metrics", {})).body as { totals: { sessions: number } };
+    assert.equal(metrics.totals.sessions, 1);
+
+    const search = (await get("/api/search", { q: "zebra" })).body as { sessionsSearched: number; results: { file: string }[] };
+    assert.equal(search.sessionsSearched, 1);
+    assert.ok(search.results.every((m) => !m.file.includes("secret")));
+
+    const journey = (await get("/api/journey", { fresh: "1" })).body as { nodes: { name: string }[] };
+    assert.deepEqual(journey.nodes.map((n) => n.name), ["demo"]);
+
+    assert.equal((await get("/api/session", { file: hidden })).status, 404);
+    assert.equal((await get("/api/repo", { repoRoot, path: path.join(repoRoot, "secret-thing") })).status, 404);
+  } finally {
+    if (prevRoots === undefined) delete process.env.CLAUDE_CODE_LOG_ROOTS;
+    else process.env.CLAUDE_CODE_LOG_ROOTS = prevRoots;
+    if (prevExcl === undefined) delete process.env.CLAUDE_CODE_LOG_EXCLUDE;
+    else process.env.CLAUDE_CODE_LOG_EXCLUDE = prevExcl;
   }
 });
 

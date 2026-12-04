@@ -139,7 +139,7 @@ Click the **⚙ gear** in the top bar. Two paths, persisted to `localStorage`, s
 
 `~` and `$HOME` are expanded server-side. "Save & rescan" drops the caches and reloads the view against the new paths.
 
-`CLAUDE_CODE_LOG_EXCLUDE` (comma-separated substrings) keeps matching project directories out of the Spend tab: a log directory whose name contains any of them is never opened. The other tabs don't read it yet.
+`CLAUDE_CODE_LOG_EXCLUDE` (comma-separated substrings) keeps matching projects out of every tab: a log directory whose name contains any of them is never opened — not listed on Overview or a repo page, not counted by Data Viz or Spend, not searched by Search or Words — and `/api/session` answers 404 for a transcript inside one. The same substrings apply to paths: a repo under the base root whose path matches is never crawled (and `/api/repo` answers 404 for it), and Journey drops `history.jsonl` entries for matching projects. `history.jsonl` is a single file, so those entries are still read as bytes before they are dropped.
 
 ### The directory-name encoding
 

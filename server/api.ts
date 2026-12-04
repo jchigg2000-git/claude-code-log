@@ -7,6 +7,7 @@ import { buildWords, clearWordsCache } from "./words.ts";
 import { buildSpend, clearSpendCache } from "./spend.ts";
 import { readTranscriptCapped, TRANSCRIPT_EVENT_CAP } from "./jsonl.ts";
 import { resolveRoot, safeResolveReal } from "./paths.ts";
+import { isExcludedPath } from "./exclude.ts";
 
 function send(res: ServerResponse, status: number, body: unknown): void {
   const json = JSON.stringify(body);
@@ -149,6 +150,10 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         send(res, 400, { error: "repo path is outside the configured base root" });
         return true;
       }
+      if (isExcludedPath(repoPath)) {
+        send(res, 404, { error: "excluded by CLAUDE_CODE_LOG_EXCLUDE" });
+        return true;
+      }
       send(res, 200, await buildRepoDetail(repoPath, name, logDir));
       return true;
     }
@@ -213,6 +218,12 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       const file = await safeResolveReal(logDir, rawFile);
       if (!file || !file.endsWith(".jsonl")) {
         send(res, 400, { error: "session file is outside the configured log location" });
+        return true;
+      }
+      // Checked on the caller's path as well as the resolved one, so a symlink
+      // can't launder an excluded project's transcript past the filter.
+      if (isExcludedPath(file) || isExcludedPath(rawFile)) {
+        send(res, 404, { error: "excluded by CLAUDE_CODE_LOG_EXCLUDE" });
         return true;
       }
       // `limit` can lower the event cap but never raise it — clamped the same
