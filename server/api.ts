@@ -4,6 +4,7 @@ import { buildMetrics, clearMetricsCache } from "./metrics.ts";
 import { buildJourney, clearJourneyCache } from "./journey.ts";
 import { buildSearch } from "./search.ts";
 import { buildWords, clearWordsCache } from "./words.ts";
+import { buildSpend, clearSpendCache } from "./spend.ts";
 import { readTranscriptCapped, TRANSCRIPT_EVENT_CAP } from "./jsonl.ts";
 import { resolveRoot, safeResolveReal } from "./paths.ts";
 
@@ -189,6 +190,19 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       if (repoRoot === null) return true;
       if (fresh) clearWordsCache();
       send(res, 200, await buildWords(logDir, repoRoot));
+      return true;
+    }
+
+    if (url.pathname === "/api/spend") {
+      const logDir = await root(res, url, "logDir");
+      if (logDir === null) return true;
+      const repoRoot = await optionalRoot(res, url, "repoRoot");
+      if (repoRoot === null) return true;
+      // `days` windows every figure; absent/junk means the whole corpus. Capped like /api/journey.
+      const daysRaw = Number(url.searchParams.get("days"));
+      const days = Number.isFinite(daysRaw) && daysRaw > 0 ? Math.min(3650, Math.floor(daysRaw)) : null;
+      if (fresh) clearSpendCache();
+      send(res, 200, await buildSpend(logDir, repoRoot, days));
       return true;
     }
 
