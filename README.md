@@ -201,7 +201,7 @@ npm run typecheck
 
 Issues and pull requests are welcome. There's no formal process: open an issue
 describing what you hit, or send a PR with `npm run typecheck`, `npm test`, and
-`npm run build` green — CI runs those three on Node 24, plus `npm audit --omit=dev`
+`npm run build` green on Node 24, plus a clean `npm audit --omit=dev`
 (production dependencies must be free of high-severity advisories).
 
 This is a personal tool published because it might be useful, not a project
