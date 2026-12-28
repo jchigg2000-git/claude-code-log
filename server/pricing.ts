@@ -73,13 +73,14 @@ const fromTuple = ([input, output, cacheWrite, cacheRead]: RateTuple): ModelRate
 /**
  * Per-model list prices (Anthropic first-party API), keyed by model-id prefix;
  * the longest matching prefix wins, so `claude-fable-5-2` beats `claude-fable-5`.
- * Verified against the claude-api reference's model table (cached 2026-11-03).
+ * Verified against the claude-api reference's model table (cached 2026-11-03);
+ * Opus 5.6 and Sonnet 5.6 against the public pricing page (2026-12-28).
  *
  * The family table above is too coarse for these: within one family the
- * point releases are priced differently (Opus 5.5 $4/$20 vs Opus 5 $5/$25,
+ * point releases are priced differently (Opus 5.5 and 5.6 $4/$20 vs Opus 5 $5/$25,
  * Sonnet 5.x $2/$10 vs Sonnet 4.6 $3/$15, Haiku 5.5 $0.10/$0.50 vs Haiku 4.5
  * $1/$5), and cache reads are not always 0.1× input (0.025× on Fable /
- * Mythos 5.1 and 5.2, 0.05× on Opus 5.5 and Sonnet 5.5).
+ * Mythos 5.1 and 5.2, 0.05× on Opus 5.5/5.6 and Sonnet 5.5/5.6).
  *
  * Not modelled: Haiku 5.5's long-prompt tier ($0.50/$2.50 above 100K prompt
  * tokens) — every Haiku 5.5 call is priced at the base tier, as the owner's
@@ -93,11 +94,13 @@ export const MODEL_PRICING: Record<string, ModelRates> = {
   "claude-mythos-5-1": rates(10, 50, 0.25),
   "claude-fable-5": rates(10, 50, 1),
   "claude-mythos-5": rates(10, 50, 1),
+  "claude-opus-5-6": rates(4, 20, 0.2),
   "claude-opus-5-5": rates(4, 20, 0.2),
   "claude-opus-5": rates(5, 25, 0.5),
   "claude-opus-4-8": rates(5, 25, 0.5),
   "claude-opus-4-7": rates(5, 25, 0.5),
   "claude-opus-4-6": rates(5, 25, 0.5),
+  "claude-sonnet-5-6": rates(2, 10, 0.1),
   "claude-sonnet-5-5": rates(2, 10, 0.1),
   "claude-sonnet-5": rates(2, 10, 0.2),
   "claude-sonnet-4-6": rates(3, 15, 0.3),
@@ -107,7 +110,7 @@ export const MODEL_PRICING: Record<string, ModelRates> = {
 const MODEL_KEYS = Object.keys(MODEL_PRICING).sort((a, b) => b.length - a.length);
 
 /** The date the built-in tables reflect. MUST be bumped whenever either table is edited. */
-export const PRICING_EFFECTIVE = "2026-11-03";
+export const PRICING_EFFECTIVE = "2026-12-28";
 
 /** Model ids on the modern ($5/$25) opus rate: Opus 4.5–4.8 and Opus 5+. */
 const MODERN_OPUS = /opus-(4-[5-9]|[5-9])/;
