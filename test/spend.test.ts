@@ -230,3 +230,18 @@ test("the days window drops older messages, and excluded project dirs are never 
     else process.env.CLAUDE_CODE_LOG_EXCLUDE = prev;
   }
 });
+
+test("Opus 5.6 prices at its own $4/$20 rate, not the Opus 5 row or the opus family", () => {
+  const p = { rates: DEFAULT_PRICING, source: "built-in" as const, effective: "x" };
+  const r = ratesFor("claude-opus-5-6", p);
+  assert.deepEqual(r, { input: 4, output: 20, cacheRead: 0.2, cacheWrite5m: 5, cacheWrite1h: 8, estimated: false });
+  assert.equal(ratesFor("claude-opus-5-6[1m]", p)?.output, 20);
+  assert.equal(ratesFor("us.anthropic.claude-opus-5-6-20261215", p)?.input, 4);
+});
+
+test("Sonnet 5.6 prices at its own $2/$10 rate with $0.10 cache reads, not the Sonnet 5 row or the sonnet family", () => {
+  const p = { rates: DEFAULT_PRICING, source: "built-in" as const, effective: "x" };
+  const r = ratesFor("claude-sonnet-5-6", p);
+  assert.deepEqual(r, { input: 2, output: 10, cacheRead: 0.1, cacheWrite5m: 2.5, cacheWrite1h: 4, estimated: false });
+  assert.equal(ratesFor("claude-sonnet-5-6[1m]", p)?.cacheRead, 0.1);
+});
