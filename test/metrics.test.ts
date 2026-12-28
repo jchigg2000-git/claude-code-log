@@ -478,3 +478,33 @@ test("a corpus hosted under the system temp dir still counts", () => {
   assert.equal(isScaffold("-var-folders-8q-kzwzt-T-ccl-metrics-abc123"), false);
   assert.equal(isScaffold("-tmp-demo-operator-projects"), false);
 });
+
+test("Fable 5.2 prices at its own $8/$40 rate, not the fable family's", async () => {
+  const logDir = await corpus({
+    [PROJ]: {
+      "s1.jsonl": [
+        line({
+          type: "assistant",
+          timestamp: "2026-11-16T10:00:00.000Z",
+          message: {
+            role: "assistant",
+            id: "msg_fable52",
+            model: "claude-fable-5-2",
+            usage: {
+              input_tokens: 1_000_000,
+              output_tokens: 100_000,
+              cache_creation_input_tokens: 200_000,
+              cache_creation: { ephemeral_5m_input_tokens: 100_000, ephemeral_1h_input_tokens: 100_000 },
+              cache_read_input_tokens: 10_000_000,
+            },
+            content: [{ type: "text", text: "x" }],
+          },
+        }),
+      ],
+    },
+  });
+
+  const m = await buildMetrics(logDir);
+  // 1M*8 + 100k*40 + 100k*10 (5-minute) + 100k*16 (1-hour) + 10M*0.2, all per 1M tokens.
+  assert.equal(m.totals.cost, 16.6);
+});
